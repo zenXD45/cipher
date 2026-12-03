@@ -1,5 +1,7 @@
 # Cipher
 
+> Current state, deployment details, test commands, and the next feature plan: **[HANDOFF.md](HANDOFF.md)**.
+
 An invite-only chat app with end-to-end encryption in the browser. Messages are sealed
 twice — once for the sender, once for the recipient — with AES-256-GCM content keys wrapped
 by RSA-OAEP. The server stores opaque ciphertext blobs and never sees a plaintext message.
