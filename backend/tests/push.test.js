@@ -177,7 +177,7 @@ describe('push notifications', () => {
     assert.equal(row.keys.auth, base.keys.auth);
   });
 
-  test('subscriptions are isolated per user and duplicate endpoints upsert', async () => {
+  test('subscriptions are isolated per user and shared endpoints stay separate', async () => {
     const alice = await signup(app, 'pushisoalice');
     const bob = await signup(app, 'pushisobob');
     const aliceEndpoint = endpointFor('iso-alice');
@@ -208,13 +208,31 @@ describe('push notifications', () => {
     assert.equal(updated.keys.p256dh, replacementKeys.p256dh);
     assert.equal(String(updated.userId), alice.user.id);
 
-    const reassigned = await subscribe(bob, { endpoint: aliceEndpoint, keys: validKeys() });
-    assert.equal(reassigned.status, 201);
-    assert.deepEqual(reassigned.body, { ok: true });
+    const shared = await subscribe(bob, { endpoint: aliceEndpoint, keys: validKeys() });
+    assert.equal(shared.status, 201);
+    assert.deepEqual(shared.body, { ok: true });
+    assert.equal(await PushSubscription.countDocuments({ endpoint: aliceEndpoint }), 2);
+
+    const aliceRow = await PushSubscription.findOne({
+      endpoint: aliceEndpoint,
+      userId: alice.user.id
+    }).lean();
+    const bobRow = await PushSubscription.findOne({
+      endpoint: aliceEndpoint,
+      userId: bob.user.id
+    }).lean();
+    assert.ok(aliceRow, 'alice keeps her own row for the shared endpoint');
+    assert.ok(bobRow, 'bob gets his own row for the shared endpoint');
+    assert.equal(aliceRow.keys.p256dh, replacementKeys.p256dh);
+    assert.equal(bobRow.keys.p256dh, validKeys().p256dh);
+    assert.equal(JSON.stringify(shared.body).includes(alice.user.id), false);
+
+    const bobDropsShared = await unsubscribe(bob, { endpoint: aliceEndpoint });
+    assert.equal(bobDropsShared.status, 200);
     assert.equal(await PushSubscription.countDocuments({ endpoint: aliceEndpoint }), 1);
-    const moved = await PushSubscription.findOne({ endpoint: aliceEndpoint }).lean();
-    assert.equal(String(moved.userId), bob.user.id);
-    assert.equal(JSON.stringify(reassigned.body).includes(alice.user.id), false);
+    assert.ok(
+      await PushSubscription.exists({ endpoint: aliceEndpoint, userId: alice.user.id })
+    );
   });
 
   test('message send pushes a generic payload to the recipient only', async () => {

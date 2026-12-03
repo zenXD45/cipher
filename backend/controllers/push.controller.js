@@ -41,20 +41,18 @@ export async function subscribe(req, res) {
     return res.status(400).json({ error: 'keys.p256dh and keys.auth are required strings' });
   }
 
+  const owner = { userId: req.userId, endpoint };
   try {
     await PushSubscription.findOneAndUpdate(
-      { endpoint },
-      { $set: { userId: req.userId, keys: { p256dh, auth } } },
+      owner,
+      { $set: { keys: { p256dh, auth } } },
       { upsert: true, setDefaultsOnInsert: true }
     );
   } catch (err) {
-    // A concurrent upsert can win the unique endpoint index first; retry
-    // without upsert so the caller still owns the endpoint row.
+    // A concurrent upsert can win the compound index first; retry without
+    // upsert so this user's endpoint row still gets the latest keys.
     if (err?.code !== 11000) throw err;
-    await PushSubscription.updateOne(
-      { endpoint },
-      { $set: { userId: req.userId, keys: { p256dh, auth } } }
-    );
+    await PushSubscription.updateOne(owner, { $set: { keys: { p256dh, auth } } });
   }
 
   res.status(201).json({ ok: true });
