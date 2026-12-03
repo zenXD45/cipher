@@ -50,11 +50,14 @@ export const api = {
   health: () => request('/health'),
   signup: (body) => request('/api/auth/signup', { method: 'POST', body }),
   login: (body) => request('/api/auth/login', { method: 'POST', body }),
+  logout: () => request('/api/auth/logout', { method: 'POST' }),
+  changePassword: (body) => request('/api/auth/password', { method: 'PUT', body }),
   me: () => request('/api/auth/me'),
   storeKey: (spki) => request('/api/auth/keys', { method: 'PUT', body: { spki } }),
   searchUsers: (q) => request(`/api/users${q ? `?q=${encodeURIComponent(q)}` : ''}`),
   getUser: (id) => request(`/api/users/${id}`),
   patchAccount: (body) => request('/api/account', { method: 'PATCH', body }),
+  deleteAccount: (body) => request('/api/account', { method: 'DELETE', body }),
   conversations: () => request('/api/conversations'),
   thread: (peerId, before, limit) => {
     const params = new URLSearchParams();
@@ -64,5 +67,10 @@ export const api = {
     return request(`/api/messages/${peerId}${qs ? `?${qs}` : ''}`);
   },
   sendMessage: (peerId, body) => request(`/api/messages/${peerId}`, { method: 'POST', body }),
-  markRead: (messageId) => request(`/api/messages/${messageId}/read`, { method: 'POST' })
+  markRead: (messageId) => request(`/api/messages/${messageId}/read`, { method: 'POST' }),
+  createInvite: () => request('/api/invites', { method: 'POST' }),
+  previewInvite: (token) => request('/api/invites/preview', { method: 'POST', body: { token } }),
+  acceptInvite: (token) => request('/api/invites/accept', { method: 'POST', body: { token } }),
+  invites: () => request('/api/invites'),
+  revokeInvite: (id) => request(`/api/invites/${encodeURIComponent(id)}`, { method: 'DELETE' })
 };

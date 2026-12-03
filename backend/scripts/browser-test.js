@@ -36,6 +36,7 @@ const BASE = `http://localhost:${API_PORT}`;
 const suffix = Date.now().toString(36);
 const ALICE = `alice${suffix}`;
 const BOB = `bob${suffix}`;
+const DAVE = `dave${suffix}`;
 const PASSWORD = 'Secret-1234';
 const SECRET_TEXT = `the falcon dives at dawn ${suffix}`;
 
@@ -113,6 +114,31 @@ async function rowByName(page, name) {
     if (text === name) return row;
   }
   return null;
+}
+
+async function createInvite(page) {
+  await page.click('.invite-entry');
+  await waitFor(page, () => page.$('[role="dialog"]'), 5000, 'invite dialog');
+  await page.click('.invite-create');
+  const link = await waitFor(
+    page,
+    async () => {
+      const el = await page.$('input[name="invite-link"]');
+      return el ? el.evaluate((e) => e.value) : null;
+    },
+    8000,
+    'invite link'
+  );
+  return link;
+}
+
+async function closeInviteDialog(page) {
+  await page.click('.invite-done');
+  await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'invite dialog closed');
+}
+
+function isThirdPartyConsoleError(text) {
+  return /Failed to load resource|net::ERR|example\.org/.test(text);
 }
 
 function log(child, label) {
@@ -282,41 +308,127 @@ step = "signup alice"
   await waitFor(page, () => page.$('.sidebar .wordmark'), 15000, 'alice sidebar');
   check('wordmark appears after signup', (await page.$eval('.sidebar .wordmark', (e) => e.textContent)) === 'Cipher');
   check('E2EE chip active', (await page.$eval('.chip-e2ee', (e) => e.textContent.trim())).includes('E2EE Active'));
-  check('search input present', Boolean(await page.$('input[name="search-users"]')));
+  check('invite entry present', Boolean(await page.$('.invite-entry')));
+  check('conversation filter present', Boolean(await page.$('input[name="filter-conversations"]')));
+  check(
+    'conversation filter is labelled',
+    (await page.$eval('input[name="filter-conversations"]', (e) => e.getAttribute('aria-label'))) ===
+      'Filter conversations'
+  );
   check('conversations empty state', (await page.$eval('.list-empty', (e) => e.textContent)).includes('No conversations'));
+
+step = 'create invite'
+  const inviteUrl = await createInvite(page);
+  const inviteToken = inviteUrl.split('/invite/')[1] || '';
+  check('invite url points at the app', inviteUrl.startsWith(BASE) && inviteUrl.includes('/invite/'), inviteUrl);
+  check('invite token is 43-char base64url', /^[A-Za-z0-9_-]{43}$/.test(inviteToken), inviteToken);
+  check('invite dialog warns it is single use', Boolean(await page.$('.invite-warning')));
+  check('invite dialog lists the active invite', Boolean(await page.$('.invite-row .invite-revoke')));
+  await closeInviteDialog(page);
 
 step = "bob signup"
   // ---- Bob in a second context ----
   const ctxB = await browser.createBrowserContext();
   const pageB = await ctxB.newPage();
   await pageB.setViewport({ width: 1280, height: 900 });
-  const bErrors = [];
+  const bConsoleErrors = [];
+  const bPageErrors = [];
   pageB.on('console', (m) => {
     if (m.type() === 'error') {
-      bErrors.push(m.text());
+      bConsoleErrors.push(m.text());
       dbg('[bob] console error:', m.text().slice(0, 160));
     }
   });
   pageB.on('pageerror', (e) => {
-    bErrors.push(String(e));
+    bPageErrors.push(String(e));
     dbg('[bob] pageerror:', String(e).slice(0, 160));
   });
   pageB.on('close', () => dbg('[bob] PAGE CLOSED'));
   pageB.on('error', (e) => dbg('[bob] PAGE ERROR:', e.message));
-  await pageB.goto(BASE, { waitUntil: 'domcontentloaded' });
+
+  // ---- Bob opens the invite link logged out and signs up ----
+  await pageB.goto(`${BASE}/invite/${inviteToken}`, { waitUntil: 'domcontentloaded' });
   await settle(pageB);
+  check(
+    'invite token is stripped from the url at boot',
+    await waitFor(pageB, () => !pageB.url().includes(inviteToken), 8000, 'url cleanup'),
+    pageB.url()
+  );
+  check('invite banner shows on the auth screen', Boolean(await pageB.$('.invite-banner')));
+  check(
+    'invite token parked in sessionStorage before accept',
+    (await pageB.evaluate(() => sessionStorage.getItem('cipher:invite'))) === inviteToken
+  );
   await clickButton(pageB, 'Sign up');
+  await waitFor(pageB, () => pageB.$('#auth-title'), 5000, 'bob signup card');
+  check('invite banner persists on signup', Boolean(await pageB.$('.invite-banner')));
   await typeSafely(pageB, 'input[name="username"]', BOB);
   await typeSafely(pageB, 'input[name="email"]', `${BOB}@example.com`);
   await typeSafely(pageB, 'input[name="password"]', PASSWORD);
   await pageB.click('button[type="submit"]');
 
+  const inviteHeading = await waitFor(
+    pageB,
+    async () => {
+      const el = await pageB.$('#invite-heading');
+      return el ? (await el.evaluate((e) => e.textContent)).trim() : null;
+    },
+    20000,
+    'invite screen after signup'
+  );
+  check('invite screen names alice', inviteHeading.toLowerCase().includes(ALICE), inviteHeading);
+  check('invite is not auto-accepted', !(await pageB.$('.chat-window')));
+
+step = 'accept invite'
+  await pageB.click('.invite-accept');
+  await waitFor(
+    pageB,
+    async () => {
+      const el = await pageB.$('.chat-window .chat-header h2');
+      return el ? (await el.evaluate((e) => e.textContent)) === ALICE : false;
+    },
+    15000,
+    'thread opens as alice'
+  );
+  check('accept opens the alice thread', true);
+  check('accepted thread starts empty', Boolean(await pageB.$('.thread-empty')));
+  check('bob list shows alice after accept', Boolean(await rowByName(pageB, ALICE)));
+  const tokenAudit = await pageB.evaluate((t) => ({
+    url: location.href,
+    stored: sessionStorage.getItem('cipher:invite'),
+    inLocalStorage: Object.values(localStorage).some((v) => String(v).includes(t)),
+    inDom: document.documentElement.outerHTML.includes(t),
+    inTitle: document.title.includes(t)
+  }), inviteToken);
+  check(
+    'accepted invite token is gone from url/storage/dom',
+    !tokenAudit.url.includes(inviteToken) &&
+      tokenAudit.stored === null &&
+      !tokenAudit.inLocalStorage &&
+      !tokenAudit.inDom &&
+      !tokenAudit.inTitle,
+    JSON.stringify(tokenAudit)
+  );
+
 step = "thread open"
-  // ---- Alice finds bob and opens a thread ----
-  await typeSafely(page, 'input[name="search-users"]', BOB);
-  const aliceRow = await waitFor(page, () => rowByName(page, BOB), 10000, 'bob result row');
-  check('search surfaces bob', Boolean(aliceRow));
-  await aliceRow.click();
+  // ---- Alice reloads and finds bob from the accepted connection ----
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await settle(page);
+  await waitFor(page, () => page.$('.sidebar .wordmark'), 12000, 'alice reload shell');
+  const aliceRow = await waitFor(page, () => rowByName(page, BOB), 10000, 'bob conversation row');
+  check('alice list gains bob after accept', Boolean(aliceRow));
+
+  // Local filter narrows the loaded list; a miss shows the empty state.
+  await typeSafely(page, 'input[name="filter-conversations"]', 'no-such-conversation');
+  check(
+    'non-matching filter shows the empty state',
+    await waitFor(page, () => page.$('.list-empty'), 4000, 'filtered empty state')
+  );
+  check('filtered empty state mentions the query', (await page.$eval('.list-empty', (e) => e.textContent)).includes('No conversations match'));
+  await page.click('button[aria-label="Clear filter"]');
+  await waitFor(page, () => rowByName(page, BOB), 4000, 'row returns');
+
+  await (await rowByName(page, BOB)).click();
   check('thread panel opens', await waitFor(page, () => page.$('.chat-window .chat-header h2'), 6000, 'thread header'));
   check('thread empty before send', Boolean(await page.$('.thread-empty')));
 
@@ -460,9 +572,8 @@ step = "fresh device"
   await typeSafely(pageC, 'input[name="password"]', PASSWORD);
   await pageC.click('button[type="submit"]');
   await waitFor(pageC, () => pageC.$('.sidebar .wordmark'), 15000, 'bob fresh device logged in');
-  await typeSafely(pageC, 'input[name="search-users"]', ALICE);
-  const rowC = await waitFor(pageC, () => pageC.$('.conv-row'), 10000, 'alice row');
-  check('fresh device finds alice', Boolean(rowC));
+  const rowC = await waitFor(pageC, () => rowByName(pageC, ALICE), 10000, 'alice row');
+  check('fresh device lists the accepted conversation', Boolean(rowC));
   await rowC.click();
   const locked = await waitFor(pageC, () => pageC.$('.message-bubble .bubble-text') || pageC.$('.thread-empty'), 10000, 'thread or empty');
   if (locked) {
@@ -472,6 +583,180 @@ step = "fresh device"
     check('fresh device shows locked messages', false, 'no bubbles rendered');
   }
 
+step = 'security: directory'
+  const directoryStatus = await pageB.evaluate(async () => {
+    const token = localStorage.getItem('cipher:token');
+    const res = await fetch('/api/users?q=x', { headers: { Authorization: `Bearer ${token}` } });
+    return res.status;
+  });
+  check('global user directory is gone', directoryStatus === 404, `status=${directoryStatus}`);
+
+  const aliceId = await page.evaluate(async () => {
+    const token = localStorage.getItem('cipher:token');
+    const res = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
+    return (await res.json()).user.id;
+  });
+  const friendStatus = await pageB.evaluate(async (peerId) => {
+    const token = localStorage.getItem('cipher:token');
+    const res = await fetch(`/api/users/${peerId}`, { headers: { Authorization: `Bearer ${token}` } });
+    return res.status;
+  }, aliceId);
+  check('connected peer can fetch alice profile', friendStatus === 200, `status=${friendStatus}`);
+
+step = 'security: invite reuse'
+  // Fresh browser, logged out, XSS sentinel armed before any app script runs.
+  const ctxE = await browser.createBrowserContext();
+  const pageE = await ctxE.newPage();
+  await pageE.setViewport({ width: 1280, height: 900 });
+  const eConsoleErrors = [];
+  const ePageErrors = [];
+  pageE.on('console', (m) => {
+    if (m.type() === 'error') {
+      eConsoleErrors.push(m.text());
+      dbg('[xss] console error:', m.text().slice(0, 160));
+    }
+  });
+  pageE.on('pageerror', (e) => {
+    ePageErrors.push(String(e));
+    dbg('[xss] pageerror:', String(e).slice(0, 160));
+  });
+  pageE.on('dialog', (d) => d.dismiss().catch(() => {}));
+  await pageE.evaluateOnNewDocument(() => {
+    window.__xss = 0;
+    const trip = () => {
+      window.__xss = 1;
+    };
+    window.alert = trip;
+    window.confirm = trip;
+    window.prompt = trip;
+  });
+
+  await pageE.goto(`${BASE}/invite/${inviteToken}`, { waitUntil: 'domcontentloaded' });
+  await settle(pageE);
+  check(
+    'consumed invite url strips the token too',
+    await waitFor(pageE, () => !pageE.url().includes(inviteToken), 8000, 'reused url cleanup')
+  );
+  check('consumed invite shows the auth banner', Boolean(await pageE.$('.invite-banner')));
+  await typeSafely(pageE, 'input[name="username"]', BOB);
+  await typeSafely(pageE, 'input[name="password"]', PASSWORD);
+  await pageE.click('button[type="submit"]');
+  const reusedHeading = await waitFor(
+    pageE,
+    async () => {
+      const el = await pageE.$('#invite-heading');
+      return el ? (await el.evaluate((e) => e.textContent)).trim() : null;
+    },
+    20000,
+    'reused invite state'
+  );
+  check('consumed invite shows the generic invalid state', /no longer valid/i.test(reusedHeading), reusedHeading);
+  check('consumed invite is not auto-accepted', !(await pageE.$('.chat-window')));
+  check('consumed invite executes no xss', (await pageE.evaluate(() => window.__xss)) === 0);
+
+step = 'security: hostile token'
+  const hostileToken = '<img src=x onerror=window.__xss=1>';
+  await pageE.goto(`${BASE}/invite/${encodeURIComponent(hostileToken)}`, { waitUntil: 'domcontentloaded' });
+  await settle(pageE);
+  const hostileHeading = await waitFor(
+    pageE,
+    async () => {
+      const el = await pageE.$('#invite-heading');
+      return el ? (await el.evaluate((e) => e.textContent)).trim() : null;
+    },
+    15000,
+    'hostile token state'
+  );
+  check('hostile token reaches the invalid state', /no longer valid/i.test(hostileHeading), hostileHeading);
+  const hostileDom = await pageE.evaluate(() => ({
+    injectedImages: document.querySelectorAll('img[src="x"]').length,
+    injectedScripts: [...document.scripts].filter((s) => (s.textContent || '').includes('__xss')).length,
+    xss: window.__xss
+  }));
+  check('hostile token injects no img/script', hostileDom.injectedImages === 0 && hostileDom.injectedScripts === 0, JSON.stringify(hostileDom));
+  check('hostile token executes no xss', hostileDom.xss === 0);
+
+step = 'security: avatar xss'
+  const hostileAvatar = 'https://example.org/a.png" onerror="window.__xss=1';
+  const avatarPatch = await page.evaluate(async (avatar) => {
+    const token = localStorage.getItem('cipher:token');
+    const res = await fetch('/api/account', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ avatar })
+    });
+    return res.status;
+  }, hostileAvatar);
+  check('alice can store an https avatar string', avatarPatch === 200, `status=${avatarPatch}`);
+
+  const avatarInviteUrl = await createInvite(page);
+  const avatarToken = avatarInviteUrl.split('/invite/')[1] || '';
+  await closeInviteDialog(page);
+
+  // Log dave out of the hostile-token screen, then sign him up via a fresh invite.
+  await pageE.click('.invite-account button');
+  await waitFor(pageE, () => pageE.$('#auth-title'), 8000, 'signed out');
+  await pageE.goto(`${BASE}/invite/${avatarToken}`, { waitUntil: 'domcontentloaded' });
+  await settle(pageE);
+  check('avatar invite strips the token at boot', await waitFor(pageE, () => !pageE.url().includes(avatarToken), 8000, 'avatar url cleanup'));
+  await clickButton(pageE, 'Sign up');
+  await waitFor(pageE, () => pageE.$('#auth-title'), 5000, 'dave signup card');
+  await typeSafely(pageE, 'input[name="username"]', DAVE);
+  await typeSafely(pageE, 'input[name="email"]', `${DAVE}@example.com`);
+  await typeSafely(pageE, 'input[name="password"]', PASSWORD);
+  await pageE.click('button[type="submit"]');
+  const avatarHeading = await waitFor(
+    pageE,
+    async () => {
+      const el = await pageE.$('#invite-heading');
+      return el ? (await el.evaluate((e) => e.textContent)).trim() : null;
+    },
+    20000,
+    'avatar invite after signup'
+  );
+  check('avatar invite names alice', avatarHeading.toLowerCase().includes(ALICE), avatarHeading);
+  const inviteAvatar = await pageE.$eval('.invite-avatar img', (e) => ({
+    src: e.getAttribute('src') || '',
+    onerror: e.hasAttribute('onerror'),
+    onload: e.hasAttribute('onload')
+  }));
+  check('invite avatar src stays https', inviteAvatar.src.startsWith('https:'), inviteAvatar.src);
+  check('invite avatar has no handler attributes', !inviteAvatar.onerror && !inviteAvatar.onload);
+  check('invite avatar executes no xss', (await pageE.evaluate(() => window.__xss)) === 0);
+
+step = 'security: revoke'
+  const revokeUrl = await createInvite(page);
+  const revokeToken = revokeUrl.split('/invite/')[1] || '';
+  page.once('dialog', (d) => d.accept().catch(() => {}));
+  await page.click('.invite-revoke');
+  check(
+    'revoked invite leaves the active list',
+    await waitFor(page, () => page.$$eval('.invite-row', (els) => els.length === 1), 8000, 'revoked row removed')
+  );
+  await closeInviteDialog(page);
+
+  await pageE.goto(`${BASE}/invite/${revokeToken}`, { waitUntil: 'domcontentloaded' });
+  await settle(pageE);
+  const revokedHeading = await waitFor(
+    pageE,
+    async () => {
+      const el = await pageE.$('#invite-heading');
+      return el ? (await el.evaluate((e) => e.textContent)).trim() : null;
+    },
+    15000,
+    'revoked invite state'
+  );
+  check('revoked invite shows the generic invalid state', /no longer valid/i.test(revokedHeading), revokedHeading);
+  check('revoked invite is not auto-accepted', !(await pageE.$('.chat-window')));
+
+step = 'security: gating'
+  const strangerStatus = await pageE.evaluate(async (peerId) => {
+    const token = localStorage.getItem('cipher:token');
+    const res = await fetch(`/api/users/${peerId}`, { headers: { Authorization: `Bearer ${token}` } });
+    return res.status;
+  }, aliceId);
+  check('stranger cannot fetch alice profile', strangerStatus === 403, `status=${strangerStatus}`);
+
 step = 'audit: semantics'
   check('chat header shows E2EE chip', Boolean(await page.$('.chat-window .chip-e2ee')));
   check('message timestamps render', Boolean(await page.$('.message-time')));
@@ -479,9 +764,11 @@ step = 'audit: semantics'
   check('logout control present', Boolean(await page.$('button[aria-label="Log out"]')));
   check('settings control present', Boolean(await page.$('button[aria-label="Settings"]')));
   check(
-    'search box labeled Search users',
-    (await page.$eval('input[name="search-users"]', (e) => e.getAttribute('aria-label'))) === 'Search users'
+    'filter box labeled Filter conversations',
+    (await page.$eval('input[name="filter-conversations"]', (e) => e.getAttribute('aria-label'))) ===
+      'Filter conversations'
   );
+  check('invite entry present in sidebar', Boolean(await page.$('.invite-entry')));
   check(
     'composer textbox labeled Message',
     (await page.$eval('textarea[name="message"]', (e) => e.getAttribute('aria-label'))) === 'Message'
@@ -625,12 +912,17 @@ step = 'audit: semantics'
   await ctxD.close();
 
 step = "console audit"
-  check('no console errors on main flow', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));
-  check('no page errors on main flow', pageErrors.length === 0 && bErrors.length === 0 && cErrors.length === 0, [...pageErrors, ...bErrors, ...cErrors].slice(0, 3).join(' | '));
+  const consoleOnlyErrors = [...consoleErrors, ...bConsoleErrors, ...eConsoleErrors].filter(
+    (text) => !isThirdPartyConsoleError(text)
+  );
+  const allPageErrors = [...pageErrors, ...bPageErrors, ...cErrors, ...ePageErrors];
+  check('no console errors on main flow', consoleOnlyErrors.length === 0, consoleOnlyErrors.slice(0, 3).join(' | '));
+  check('no page errors on main flow', allPageErrors.length === 0, allPageErrors.slice(0, 3).join(' | '));
 
   await ctx.close();
   await ctxB.close();
   await ctxC.close();
+  await ctxE.close();
 
   const passed = checks.filter((c) => c.ok).length;
   console.log(`BROWSER PASS — ${passed}/${checks.length} checks`);

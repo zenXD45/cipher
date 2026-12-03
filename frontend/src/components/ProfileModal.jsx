@@ -1,9 +1,36 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import Icon from './Icon.jsx';
+import { Lock, XIcon } from 'lucide-react';
+import { Dialog as DialogPrimitive } from 'radix-ui';
+import {
+  Dialog,
+  DialogClose,
+  DialogOverlay,
+  DialogPortal,
+  DialogTitle,
+} from './ui/dialog.jsx';
+import { Button } from './ui/button.jsx';
+import { Input } from './ui/input.jsx';
 import { useAuth, useOwnFingerprint } from '../context/AuthContext.jsx';
-import { api } from '../lib/api.js';
+import { api, setToken } from '../lib/api.js';
 import * as keyStore from '../lib/keyStore.js';
 import { generateKeyPair } from '../lib/crypto.js';
+
+function Group({ title, children }) {
+  return (
+    <section className="space-y-3.5">
+      <h3 className="border-b border-line-soft pb-2 font-sans text-[11px] font-[650] uppercase tracking-[0.09em] text-ink-muted">
+        {title}
+      </h3>
+      {children}
+    </section>
+  );
+}
+
+function FieldLabel({ children }) {
+  return <span className="text-[12px] font-semibold text-ink-muted">{children}</span>;
+}
+
+const inputClass = 'h-11 rounded-[9px] border-line-control bg-bg text-ink dark:bg-bg';
 
 export default function ProfileModal({ onClose }) {
   const { user, updateSelf, logout } = useAuth();
@@ -20,23 +47,16 @@ export default function ProfileModal({ onClose }) {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [rotating, setRotating] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   useEffect(() => {
     setUsername(user?.username || '');
     setAvatar(user?.avatar || '');
   }, [user]);
-
-  useEffect(() => {
-    firstFieldRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const onKey = (event) => {
-      if (event.key === 'Escape') onCloseRef.current();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
 
   const save = useCallback(
     async (event) => {
@@ -58,6 +78,44 @@ export default function ProfileModal({ onClose }) {
     [busy, username, avatar, updateSelf]
   );
 
+  const changePassword = useCallback(
+    async (event) => {
+      event.preventDefault();
+      if (passwordBusy) return;
+      setPasswordBusy(true);
+      setError('');
+      setNotice('');
+      try {
+        const data = await api.changePassword({ currentPassword, newPassword });
+        setToken(data.token);
+        setCurrentPassword('');
+        setNewPassword('');
+        setNotice('Password changed. Other devices have been signed out.');
+      } catch (err) {
+        setError(err.message);
+      } finally {
+        setPasswordBusy(false);
+      }
+    },
+    [passwordBusy, currentPassword, newPassword]
+  );
+
+  async function deleteAccount() {
+    if (deleteBusy) return;
+    if (!window.confirm('Delete your account permanently? This cannot be undone.')) return;
+    setDeleteBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await api.deleteAccount({ password: deletePassword, confirmUsername: user?.username });
+      logout();
+      window.location.reload();
+    } catch (err) {
+      setError(err.message);
+      setDeleteBusy(false);
+    }
+  }
+
   async function rotateKey() {
     if (rotating || !user) return;
     setRotating(true);
@@ -76,92 +134,221 @@ export default function ProfileModal({ onClose }) {
   }
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Settings"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onCloseRef.current();
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onCloseRef.current();
       }}
     >
-      <section className="modal" aria-labelledby="profile-title">
-        <header className="modal-header">
-          <h2 id="profile-title">Settings</h2>
-          <button type="button" className="icon-btn" aria-label="Close" onClick={() => onCloseRef.current()}>
-            <Icon name="close" size={18} />
-          </button>
-        </header>
+      <DialogPortal>
+        <DialogOverlay className="bg-[rgb(48_40_22_/_0.32)]" />
+        <DialogPrimitive.Content
+          role="dialog"
+          aria-labelledby="profile-title"
+          aria-describedby={undefined}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            firstFieldRef.current?.focus();
+          }}
+          className="fixed top-1/2 left-1/2 z-50 flex w-[520px] max-w-[calc(100vw-32px)] max-h-[min(820px,calc(100dvh-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[10px] border border-line bg-surface-raised p-0 shadow-modal outline-none duration-100 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95"
+        >
+          <header className="flex shrink-0 items-center justify-between border-b border-line-soft px-6 py-4">
+            <DialogTitle
+              id="profile-title"
+              className="font-serif text-[22px] font-semibold leading-[1.25] tracking-[-0.01em] text-ink"
+            >
+              Settings
+            </DialogTitle>
+            <DialogClose asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="Close"
+                className="size-8 shrink-0 text-ink-muted hover:text-ink"
+              >
+                <XIcon className="size-[18px]" />
+              </Button>
+            </DialogClose>
+          </header>
 
-        <form className="modal-body" onSubmit={save}>
-          <p id="profile-error" className="auth-error" role="alert" aria-live="polite">
-            {error}
-          </p>
-          {notice ? (
-            <p className="modal-notice" role="status">
-              {notice}
+          <div className="min-h-0 flex-1 space-y-7 overflow-y-auto px-6 py-5">
+            <p
+              id="profile-error"
+              className="auth-error text-[12.5px] text-danger empty:hidden"
+              role="alert"
+              aria-live="polite"
+            >
+              {error}
             </p>
-          ) : null}
+            {notice ? (
+              <p
+                className="modal-notice rounded-[9px] border border-accent-line bg-transparent px-3 py-2 text-[12.5px] text-accent-text"
+                role="status"
+              >
+                {notice}
+              </p>
+            ) : null}
 
-          <label className="field">
-            <span>Username</span>
-            <input
-              ref={firstFieldRef}
-              name="username"
-              autoCapitalize="none"
-              spellCheck="false"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-            />
-          </label>
+            <Group title="Profile">
+              <form id="profile-form" onSubmit={save} className="space-y-3">
+                <label className="field grid gap-1.5">
+                  <FieldLabel>Username</FieldLabel>
+                  <Input
+                    ref={firstFieldRef}
+                    name="username"
+                    autoCapitalize="none"
+                    spellCheck="false"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    className={inputClass}
+                  />
+                </label>
 
-          <label className="field">
-            <span>Avatar URL</span>
-            <input
-              name="avatar"
-              type="url"
-              placeholder="https://…  (optional)"
-              value={avatar}
-              onChange={(e) => setAvatar(e.target.value)}
-            />
-          </label>
+                <label className="field grid gap-1.5">
+                  <FieldLabel>Avatar URL</FieldLabel>
+                  <Input
+                    name="avatar"
+                    type="url"
+                    placeholder="https://…  (optional)"
+                    value={avatar}
+                    onChange={(e) => setAvatar(e.target.value)}
+                    className={inputClass}
+                  />
+                </label>
+              </form>
+            </Group>
 
-          <div className="key-card">
-            <div className="key-card-head">
-              <span className="chip chip-e2ee">
-                <Icon name="lock" size={12} />
-                Active key
-              </span>
-              <button type="button" className="link-btn danger-link" onClick={rotateKey} disabled={rotating}>
-                {rotating ? 'Rotating…' : 'Rotate key'}
-              </button>
-            </div>
-            <p className="key-fingerprint" aria-label="Your key fingerprint">
-              {ownFingerprint ? ownFingerprint.match(/.{1,8}/g).join(' ') : '…'}
-            </p>
-            <p className="key-note">
-              This fingerprint identifies the public half of your key. Anyone messaging you seals
-              against it; anyone reading your messages needs the private half, which never leaves
-              this device.
-            </p>
+            <Group title="Encryption key">
+              <div className="rounded-[9px] border border-line bg-bg p-3">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-ink-muted">
+                    <Lock size={12} aria-hidden="true" />
+                    Active key
+                  </span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={rotateKey}
+                    disabled={rotating}
+                    className="h-7 px-2 text-danger hover:bg-transparent hover:text-danger"
+                  >
+                    {rotating ? 'Rotating…' : 'Rotate key'}
+                  </Button>
+                </div>
+                <p
+                  className="key-fingerprint mt-2 break-all font-mono text-[13px] font-medium leading-[1.7] tracking-[0.05em] tabular-nums text-ink"
+                  aria-label="Your key fingerprint"
+                >
+                  {ownFingerprint ? ownFingerprint.match(/.{1,8}/g).join(' ') : '…'}
+                </p>
+              </div>
+              <p className="text-[12.5px] leading-relaxed text-ink-faint">
+                This fingerprint identifies the public half of your key. Anyone messaging you
+                seals against it; anyone reading your messages needs the private half, which never
+                leaves this device.
+              </p>
+            </Group>
+
+            <Group title="Password">
+              <form id="password-form" onSubmit={changePassword}>
+                <div className="grid grid-cols-1 gap-3 min-[480px]:grid-cols-2">
+                  <label className="field grid gap-1.5">
+                    <FieldLabel>Current password</FieldLabel>
+                    <Input
+                      name="currentPassword"
+                      type="password"
+                      autoComplete="current-password"
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                      required
+                      className={inputClass}
+                    />
+                  </label>
+                  <label className="field grid gap-1.5">
+                    <FieldLabel>New password</FieldLabel>
+                    <Input
+                      name="newPassword"
+                      type="password"
+                      autoComplete="new-password"
+                      minLength={8}
+                      maxLength={72}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      required
+                      className={inputClass}
+                    />
+                  </label>
+                </div>
+                <div className="mt-3 flex justify-end">
+                  <Button
+                    type="submit"
+                    disabled={passwordBusy}
+                    className="h-9 rounded-[9px] bg-brand px-4 text-primary-foreground hover:bg-brand/90"
+                  >
+                    {passwordBusy ? 'Changing…' : 'Change password'}
+                  </Button>
+                </div>
+              </form>
+            </Group>
+
+            <Group title="Danger zone">
+              <div className="rounded-[14px] border border-danger-soft bg-transparent p-4">
+                <label className="field grid gap-1.5">
+                  <FieldLabel>Confirm with your password</FieldLabel>
+                  <Input
+                    name="deletePassword"
+                    type="password"
+                    autoComplete="current-password"
+                    value={deletePassword}
+                    onChange={(e) => setDeletePassword(e.target.value)}
+                    className={inputClass}
+                  />
+                </label>
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={deleteAccount}
+                    disabled={deleteBusy}
+                    className="h-8 px-2 text-danger hover:bg-transparent hover:text-danger"
+                  >
+                    {deleteBusy ? 'Deleting…' : 'Delete account'}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={logout}
+                    className="h-8 px-2 text-ink-muted hover:bg-transparent hover:text-ink"
+                  >
+                    Log out
+                  </Button>
+                </div>
+              </div>
+            </Group>
           </div>
 
-          <div className="modal-actions">
-            <button type="button" className="btn btn-ghost" onClick={() => onCloseRef.current()}>
+          <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line-soft bg-surface-raised px-6 py-3.5">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => onCloseRef.current()}
+              className="h-9 rounded-[9px] px-3 text-ink-muted hover:text-ink max-[520px]:w-full"
+            >
               Close
-            </button>
-            <button type="submit" className="btn btn-primary" disabled={busy}>
+            </Button>
+            <Button
+              type="submit"
+              form="profile-form"
+              disabled={busy}
+              className="h-9 rounded-[9px] bg-brand px-4 text-primary-foreground hover:bg-brand/90 max-[520px]:w-full"
+            >
               {busy ? 'Saving…' : 'Save changes'}
-            </button>
-          </div>
-        </form>
-
-        <footer className="modal-footer">
-          <button type="button" className="link-btn danger-link" onClick={logout}>
-            Log out
-          </button>
-        </footer>
-      </section>
-    </div>
+            </Button>
+          </footer>
+        </DialogPrimitive.Content>
+      </DialogPortal>
+    </Dialog>
   );
 }

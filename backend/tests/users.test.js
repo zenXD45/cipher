@@ -1,7 +1,7 @@
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import request from 'supertest';
-import { connectTestDb, closeTestDb, makeApp, signup, attachKey, fakeSpki } from './helpers.js';
+import { connectTestDb, closeTestDb, makeApp, signup, attachKey, fakeSpki, connectPair } from './helpers.js';
 
 let app;
 
@@ -12,31 +12,18 @@ describe('users', () => {
   });
   after(closeTestDb);
 
-  test('search returns other users, never the caller', async () => {
-    await signup(app, 'finderx');
-    await signup(app, 'findery');
-    const me = await signup(app, 'findme');
-    const res = await request(app)
-      .get('/api/users?q=find')
-      .set('Authorization', `Bearer ${me.token}`);
-    assert.equal(res.status, 200);
-    const names = res.body.users.map((u) => u.username);
-    assert.ok(names.includes('finderx'));
-    assert.ok(names.includes('findery'));
-    assert.ok(!names.includes('findme'));
-  });
-
-  test('search never includes the caller', async () => {
-    const me = await signup(app, 'solo');
+  test('GET /api/users is removed', async () => {
+    const me = await signup(app, 'nodirectory');
     const res = await request(app).get('/api/users').set('Authorization', `Bearer ${me.token}`);
-    assert.ok(!res.body.users.some((u) => u.username === 'solo'));
+    assert.equal(res.status, 404);
   });
 
   test('getUser exposes the public key spki + fingerprint when set', async () => {
     const owner = await signup(app, 'pubkey');
     const spki = fakeSpki();
-    await request(app).put('/api/auth/keys').set('Authorization', `Bearer ${owner.token}`).send({ spki });
+    await attachKey(app, owner.token, spki);
     const viewer = await signup(app, 'viewer');
+    await connectPair(app, owner, viewer);
     const res = await request(app)
       .get(`/api/users/${owner.user.id}`)
       .set('Authorization', `Bearer ${viewer.token}`);
@@ -45,12 +32,39 @@ describe('users', () => {
     assert.equal(res.body.user.hasKey, true);
   });
 
+  test('getUser allows the caller to view themselves', async () => {
+    const me = await signup(app, 'selfview');
+    const res = await request(app)
+      .get(`/api/users/${me.user.id}`)
+      .set('Authorization', `Bearer ${me.token}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.user.username, 'selfview');
+  });
+
+  test('getUser 403s for a stranger', async () => {
+    const owner = await signup(app, 'privateuser');
+    const stranger = await signup(app, 'stranger');
+    const res = await request(app)
+      .get(`/api/users/${owner.user.id}`)
+      .set('Authorization', `Bearer ${stranger.token}`);
+    assert.equal(res.status, 403);
+  });
+
   test('getUser 404s for a missing id', async () => {
     const me = await signup(app, 'missingid');
     const res = await request(app)
       .get('/api/users/000000000000000000000000')
       .set('Authorization', `Bearer ${me.token}`);
     assert.equal(res.status, 404);
+  });
+
+  test('getUser 404s for an invalid id', async () => {
+    const me = await signup(app, 'badid');
+    const res = await request(app)
+      .get('/api/users/not-an-object-id')
+      .set('Authorization', `Bearer ${me.token}`);
+    assert.equal(res.status, 404);
+    assert.match(res.body.error, /No such user/);
   });
 
   test('account patch updates username and sanitizes avatar', async () => {

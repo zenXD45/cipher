@@ -1,6 +1,8 @@
 import mongoose from 'mongoose';
 import { Message } from '../models/Message.js';
 import { User } from '../models/User.js';
+import { Connection } from '../models/Connection.js';
+import { canAccessPeer } from '../utils/access.js';
 
 const THREAD_PAGE = 30;
 const THREAD_MAX = 100;
@@ -70,6 +72,37 @@ export async function listConversations(req, res) {
     }
   ]);
 
+  const present = new Set(rows.map((row) => String(row.peerId)));
+  const connections = await Connection.find({ $or: [{ a: me }, { b: me }] }).lean();
+  const missing = connections
+    .map((conn) => (String(conn.a) === req.userId ? conn.b : conn.a))
+    .filter((peerId) => !present.has(String(peerId)));
+
+  if (missing.length) {
+    const users = await User.find({ _id: { $in: missing } })
+      .select('username avatar activeKey')
+      .lean();
+    const byId = new Map(users.map((user) => [String(user._id), user]));
+
+    for (const conn of connections) {
+      const peerId = String(conn.a) === req.userId ? String(conn.b) : String(conn.a);
+      if (present.has(peerId)) continue;
+      const peer = byId.get(peerId);
+      if (!peer) continue;
+      rows.push({
+        peerId,
+        peerName: peer.username || 'unknown',
+        peerAvatar: peer.avatar || '',
+        peerHasKey: Boolean(peer.activeKey),
+        lastMine: false,
+        lastAt: conn.createdAt,
+        unread: 0
+      });
+      present.add(peerId);
+    }
+    rows.sort((x, y) => new Date(y.lastAt) - new Date(x.lastAt));
+  }
+
   res.json({
     conversations: rows.map((r) => ({
       peerId: String(r.peerId),
@@ -87,6 +120,10 @@ export async function getThread(req, res) {
   const peerId = req.params.userId;
   if (!mongoose.isValidObjectId(peerId)) return res.status(400).json({ error: 'Invalid user id' });
 
+  if ((await canAccessPeer(req.userId, peerId)) !== 'ok') {
+    return res.status(403).json({ error: 'You are not connected to this user' });
+  }
+
   const filter = {
     $or: [
       { senderId: req.userId, recipientId: peerId },
@@ -95,7 +132,15 @@ export async function getThread(req, res) {
   };
   const before = req.query.before;
   if (before && mongoose.isValidObjectId(before)) {
-    const cursor = await Message.findById(before).select('createdAt').lean();
+    const cursor = await Message.findOne({
+      _id: before,
+      $or: [
+        { senderId: req.userId, recipientId: peerId },
+        { senderId: peerId, recipientId: req.userId }
+      ]
+    })
+      .select('createdAt')
+      .lean();
     if (cursor) filter.$or.forEach((clause) => (clause.createdAt = { $lt: cursor.createdAt }));
   }
   const limit = Math.min(Math.max(Number(req.query.limit) || THREAD_PAGE, 1), THREAD_MAX);
@@ -106,6 +151,7 @@ export async function getThread(req, res) {
     mine: String(m.senderId) === req.userId,
     payload: m.payload,
     keyId: m.keyId || '',
+    nonce: m.nonce || '',
     read: Boolean(m.readAt),
     createdAt: m.createdAt
   }));
@@ -124,6 +170,11 @@ export async function send(req, res) {
 
   const recipient = await User.findById(recipientId).select('activeKey').lean();
   if (!recipient) return res.status(404).json({ error: 'No such user' });
+
+  if ((await canAccessPeer(req.userId, recipientId)) !== 'ok') {
+    return res.status(403).json({ error: 'You are not connected to this user' });
+  }
+
   if (!recipient.activeKey) {
     return res.status(400).json({ error: 'Recipient has not set up encryption yet' });
   }
@@ -138,8 +189,20 @@ export async function send(req, res) {
   if (forRecipient) return res.status(400).json({ error: forRecipient });
 
   const keyId = req.body?.keyId;
-  if (typeof keyId === 'string' && !/^[0-9a-f]{64}$/.test(keyId)) {
+  if (typeof keyId !== 'string' || !/^[0-9a-f]{64}$/.test(keyId)) {
     return res.status(400).json({ error: 'keyId must be the 64-hex fingerprint of the key used' });
+  }
+  if (keyId !== recipient.activeKey.fingerprint) {
+    return res.status(409).json({ error: 'Recipient key has changed. Reload the conversation and try again.' });
+  }
+
+  const nonce = req.body?.nonce;
+  if (
+    typeof nonce !== 'string' ||
+    !/^[A-Za-z0-9+/]{22}==$/.test(nonce) ||
+    Buffer.from(nonce, 'base64').length !== 16
+  ) {
+    return res.status(400).json({ error: 'nonce must be a 16-byte base64 value' });
   }
 
   const message = await Message.create({
@@ -150,6 +213,7 @@ export async function send(req, res) {
       forRecipient: { ct: req.body.forRecipient.ct, iv: req.body.forRecipient.iv, alg: req.body.forRecipient.alg || 'AES-GCM' }
     },
     keyId: keyId || '',
+    nonce,
     readAt: null
   });
 
@@ -160,6 +224,7 @@ export async function send(req, res) {
     recipientId: String(doc.recipientId),
     payload: doc.payload,
     keyId: doc.keyId || '',
+    nonce: doc.nonce || '',
     read: Boolean(doc.readAt),
     createdAt: doc.createdAt
   };

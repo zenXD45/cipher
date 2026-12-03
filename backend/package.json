@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "node --watch server.js",
     "start": "node server.js",
-    "test": "NODE_ENV=test node --test tests/*.test.js",
+    "test": "NODE_ENV=test node --test --test-concurrency=1 tests/*.test.js",
     "smoke": "NODE_ENV=test node scripts/smoke.js",
     "browser:test": "NODE_ENV=test node scripts/browser-test.js"
   },

@@ -82,6 +82,7 @@ export function AuthProvider({ children }) {
   );
 
   const logout = useCallback(() => {
+    api.logout().catch(() => {});
     setToken(null);
     setUser(null);
     setOwnKeys(null);

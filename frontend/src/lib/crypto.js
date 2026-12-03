@@ -38,11 +38,23 @@ export async function fingerprint(spki) {
     .join('');
 }
 
-async function aesEncrypt(text) {
+// Canonical AAD: fixed key order, ids as strings, so both sides agree byte-for-byte.
+export function buildAad({ senderId, recipientId, keyId, nonce }) {
+  return JSON.stringify({
+    v: 1,
+    senderId: String(senderId),
+    recipientId: String(recipientId),
+    keyId,
+    nonce
+  });
+}
+
+async function aesEncrypt(text, aadBytes) {
   const contentKey = await crypto.subtle.generateKey(AES_ALG, true, ['encrypt', 'decrypt']);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const rawKey = await crypto.subtle.exportKey('raw', contentKey);
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, contentKey, enc.encode(text));
+  const params = aadBytes ? { name: 'AES-GCM', iv, additionalData: aadBytes } : { name: 'AES-GCM', iv };
+  const ciphertext = await crypto.subtle.encrypt(params, contentKey, enc.encode(text));
   return { rawKey, iv, ciphertext };
 }
 
@@ -55,17 +67,20 @@ async function buildSealedCopy(spki, rawKey, iv, ciphertext) {
   return { ct: b64(joined), iv: b64(iv), alg: 'AES-GCM' };
 }
 
-export async function sealMessage(text, ownSpki, peerSpki) {
+export async function sealMessage(text, ownSpki, peerSpki, ids) {
   if (typeof text !== 'string' || text.length === 0) throw new Error('Nothing to send');
   if (text.length > MAX_MESSAGE_CHARS) throw new Error('Message is too long');
-  const { rawKey, iv, ciphertext } = await aesEncrypt(text);
+  if (!ids?.senderId || !ids?.recipientId) throw new Error('Message sender and recipient are required');
+  const keyId = await fingerprint(peerSpki);
+  const nonce = b64(crypto.getRandomValues(new Uint8Array(16)));
+  const aad = buildAad({ senderId: ids.senderId, recipientId: ids.recipientId, keyId, nonce });
+  const { rawKey, iv, ciphertext } = await aesEncrypt(text, enc.encode(aad));
   const forSender = await buildSealedCopy(ownSpki, rawKey, iv, ciphertext);
   const forRecipient = await buildSealedCopy(peerSpki, rawKey, iv, ciphertext);
-  const keyId = await fingerprint(peerSpki);
-  return { forSender, forRecipient, keyId };
+  return { forSender, forRecipient, keyId, nonce };
 }
 
-export async function openMessage(copy, privateKeyB64) {
+export async function openMessage(copy, privateKeyB64, aad) {
   if (!copy?.ct || !copy?.iv) return { locked: 'malformed' };
   const joined = fromB64(copy.ct);
   if (joined.length <= WRAPPED_BYTES) return { locked: 'malformed' };
@@ -74,12 +89,15 @@ export async function openMessage(copy, privateKeyB64) {
   try {
     const privateKey = await importPrivateKey(privateKeyB64);
     const contentKey = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, wrappedKey);
+    const params = aad
+      ? { name: 'AES-GCM', iv: fromB64(copy.iv), additionalData: enc.encode(aad) }
+      : { name: 'AES-GCM', iv: fromB64(copy.iv) };
     const plain = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: fromB64(copy.iv) },
+      params,
       await crypto.subtle.importKey('raw', contentKey, AES_ALG, false, ['decrypt']),
       ciphertext
     );
-    return { text: dec.decode(plain) };
+    return { text: dec.decode(plain), authenticated: Boolean(aad) };
   } catch {
     return { locked: 'different-device' };
   }

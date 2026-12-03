@@ -5,10 +5,11 @@ import helmet from 'helmet';
 import cors from 'cors';
 import { rateLimit } from 'express-rate-limit';
 import config from './config/index.js';
-import { requireAuth } from './middleware/auth.js';
+import { requireAuth, optionalAuth } from './middleware/auth.js';
 import * as auth from './controllers/auth.controller.js';
 import * as users from './controllers/users.controller.js';
 import * as messages from './controllers/messages.controller.js';
+import * as invites from './controllers/invites.controller.js';
 
 const staticDir = path.join(config.root, '..', 'frontend', 'dist');
 
@@ -16,6 +17,7 @@ export function createApp(overrides = {}) {
   const cfg = { ...config, ...overrides };
   const app = express();
   app.disable('x-powered-by');
+  if (cfg.isProduction) app.set('trust proxy', 1);
 
   const cspDirectives = {
     defaultSrc: ["'self'"],
@@ -29,7 +31,12 @@ export function createApp(overrides = {}) {
     formAction: ["'self'"],
     frameAncestors: ["'none'"]
   };
-  app.use(helmet({ contentSecurityPolicy: { directives: cspDirectives } }));
+  app.use(
+    helmet({
+      contentSecurityPolicy: { directives: cspDirectives },
+      xFrameOptions: { action: 'deny' }
+    })
+  );
 
   app.use(
     cors({
@@ -37,7 +44,7 @@ export function createApp(overrides = {}) {
         if (!origin || origin === cfg.frontendUrl) return callback(null, true);
         return callback(null, false);
       },
-      methods: ['GET', 'POST', 'PATCH', 'OPTIONS'],
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization']
     })
   );
@@ -59,6 +66,45 @@ export function createApp(overrides = {}) {
   app.use('/api/', apiLimiter);
   app.use('/api/auth', authLimiter);
 
+  const inviteCreateLimiter = rateLimit({
+    windowMs: 60 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 10,
+    keyGenerator: (req) => req.userId,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
+  const invitePreviewLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: cfg.testRatelimit ? 2 : 60,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
+  const inviteAcceptLimiter = rateLimit({
+    windowMs: 15 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 30,
+    keyGenerator: (req) => req.userId,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
+
+  app.use('/api/invites', (_req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    res.set('X-Robots-Tag', 'noindex, nofollow');
+    next();
+  });
+  app.use('/api/invites', (req, res, next) => {
+    const length = Number(req.headers['content-length']);
+    if (Number.isFinite(length) && length > 2048) {
+      return res.status(413).json({ error: 'Payload too large' });
+    }
+    next();
+  });
+
+  app.use('/api/invites', express.json({ limit: '2kb', type: ['application/json'] }));
+  app.use('/api/invites', express.urlencoded({ limit: '2kb', extended: false }));
   app.use(express.json({ limit: cfg.bodyLimitBytes, type: ['application/json'] }));
   app.use(express.urlencoded({ extended: false }));
 
@@ -73,10 +119,18 @@ export function createApp(overrides = {}) {
 
   api.get('/auth/me', requireAuth, auth.me);
   api.put('/auth/keys', requireAuth, auth.storeKey);
+  api.post('/auth/logout', requireAuth, auth.logout);
+  api.put('/auth/password', requireAuth, auth.changePassword);
 
-  api.get('/users', requireAuth, users.searchUsers);
   api.get('/users/:id', requireAuth, users.getUser);
   api.patch('/account', requireAuth, users.updateAccount);
+  api.delete('/account', requireAuth, users.deleteAccount);
+
+  api.post('/invites', requireAuth, inviteCreateLimiter, invites.createInvite);
+  api.post('/invites/preview', invitePreviewLimiter, optionalAuth, invites.previewInvite);
+  api.post('/invites/accept', requireAuth, inviteAcceptLimiter, invites.acceptInvite);
+  api.get('/invites', requireAuth, invites.listInvites);
+  api.delete('/invites/:id', requireAuth, invites.revokeInvite);
 
   api.get('/conversations', requireAuth, messages.listConversations);
   api.get('/messages/:userId', requireAuth, messages.getThread);
@@ -96,13 +150,20 @@ export function createApp(overrides = {}) {
   }
 
   app.use((err, _req, res, _next) => {
-    const status = err.type === 'entity.too.large' ? 413 : 500;
+    const status =
+      err.type === 'entity.too.large'
+        ? 413
+        : Number.isInteger(err.status) && err.status >= 400 && err.status <= 499
+          ? err.status
+          : 500;
     const message =
       status === 413
         ? 'Payload too large'
-        : cfg.isProduction
-          ? 'Something went wrong'
-          : err.message;
+        : status < 500
+          ? err.message || 'Bad request'
+          : cfg.isProduction
+            ? 'Something went wrong'
+            : err.message;
     if (status >= 500 && !cfg.isTest) console.error(err);
     res.status(status).json({ error: message });
   });

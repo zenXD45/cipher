@@ -3,8 +3,19 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { Server } from 'socket.io';
 import { io as ioc } from 'socket.io-client';
-import { connectTestDb, closeTestDb, makeApp, signup, fakeSpki, sealedOverload } from './helpers.js';
+import {
+  connectTestDb,
+  closeTestDb,
+  makeApp,
+  signup,
+  fakeSpki,
+  randBytes,
+  sealedOverload,
+  spkiFingerprint,
+  connectPair
+} from './helpers.js';
 import initSockets from '../sockets/index.js';
+import { User } from '../models/User.js';
 
 async function listen(server) {
   await new Promise((resolve) => server.listen(0, resolve));
@@ -34,6 +45,7 @@ describe('sockets', () => {
 
     const alice = await signup(app, 'socka');
     const bob = await signup(app, 'sockb');
+    await connectPair(app, alice, bob);
 
     // bob must have a key for alice to message him; give bob one
     await fetch(`http://127.0.0.1:${port}/api/auth/keys`, {
@@ -60,6 +72,110 @@ describe('sockets', () => {
     await closeServer(server, io);
   });
 
+  test('socket handshake rejects a deleted account', async () => {
+    const app = makeApp();
+    const server = http.createServer(app);
+    const io = new Server(server, { cors: { origin: '*' } });
+    initSockets(io);
+    const port = await listen(server);
+
+    const alice = await signup(app, 'gonea');
+    await User.deleteOne({ _id: alice.user.id });
+
+    const client = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
+    const error = await new Promise((r) => client.on('connect_error', r));
+    assert.equal(error.message, 'Account no longer exists');
+    client.close();
+    await new Promise((r) => io.close(r));
+    await new Promise((r) => server.close(r));
+  });
+
+  test('typing with an invalid recipient id relays nothing', async () => {
+    const app = makeApp();
+    const server = http.createServer(app);
+    const io = new Server(server, { cors: { origin: '*' } });
+    initSockets(io);
+    const port = await listen(server);
+
+    const alice = await signup(app, 'sockc');
+    const bob = await signup(app, 'sockd');
+
+    const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
+    const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
+    await Promise.all([
+      new Promise((r) => clientA.on('connect', r)),
+      new Promise((r) => clientB.on('connect', r))
+    ]);
+
+    const heard = [];
+    clientB.on('typing', (e) => heard.push(e));
+    clientA.emit('typing', { to: 'not-an-object-id', state: true });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(heard.length, 0);
+
+    clientA.close();
+    clientB.close();
+    await closeServer(server, io);
+  });
+
+  test('typing from an unconnected user is not relayed', async () => {
+    const app = makeApp();
+    const server = http.createServer(app);
+    const io = new Server(server, { cors: { origin: '*' } });
+    initSockets(io);
+    const port = await listen(server);
+
+    const alice = await signup(app, 'sockg');
+    const bob = await signup(app, 'sockh');
+
+    const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
+    const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
+    await Promise.all([
+      new Promise((r) => clientA.on('connect', r)),
+      new Promise((r) => clientB.on('connect', r))
+    ]);
+
+    const heard = [];
+    clientB.on('typing', (e) => heard.push(e));
+    clientA.emit('typing', { to: bob.user.id, state: true });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(heard.length, 0);
+
+    clientA.close();
+    clientB.close();
+    await closeServer(server, io);
+  });
+
+  test('typing bursts are rate limited to 15 per second', async () => {
+    const app = makeApp();
+    const server = http.createServer(app);
+    const io = new Server(server, { cors: { origin: '*' } });
+    initSockets(io);
+    const port = await listen(server);
+
+    const alice = await signup(app, 'socke');
+    const bob = await signup(app, 'sockf');
+    await connectPair(app, alice, bob);
+
+    const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
+    const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
+    await Promise.all([
+      new Promise((r) => clientA.on('connect', r)),
+      new Promise((r) => clientB.on('connect', r))
+    ]);
+
+    const heard = [];
+    clientB.on('typing', (e) => heard.push(e));
+    for (let i = 0; i < 200; i += 1) clientA.emit('typing', { to: bob.user.id, state: true });
+    await new Promise((r) => setTimeout(r, 500));
+    assert.ok(heard.length > 0, 'first events should still relay');
+    assert.ok(heard.length <= 15, `expected at most 15 relays, got ${heard.length}`);
+
+    clientA.close();
+    clientB.close();
+    await closeServer(server, io);
+  });
+
   test('sending a message pushes a live message:new event to both rooms', async () => {
     const app = makeApp();
     const server = http.createServer(app);
@@ -70,10 +186,12 @@ describe('sockets', () => {
 
     const alice = await signup(app, 'livea');
     const bob = await signup(app, 'liveb');
+    await connectPair(app, alice, bob);
+    const bobSpki = fakeSpki();
     await fetch(`http://127.0.0.1:${port}/api/auth/keys`, {
       method: 'PUT',
       headers: { authorization: `Bearer ${bob.token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ spki: fakeSpki() })
+      body: JSON.stringify({ spki: bobSpki })
     });
 
     const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
@@ -90,17 +208,20 @@ describe('sockets', () => {
       body: JSON.stringify({
         forSender: sealedOverload(),
         forRecipient: sealedOverload(),
-        keyId: 'a'.repeat(64)
+        keyId: spkiFingerprint(bobSpki),
+        nonce: randBytes(16).toString('base64')
       })
     });
-    assert.equal(res.status, 201);
-    const received = await Promise.race([bHeard, new Promise((r) => setTimeout(() => r(null), 3000))]);
-    assert.ok(received, 'recipient should receive live message:new');
-    assert.equal(received.payload.forRecipient.alg, 'AES-GCM');
-
-    clientA.close();
-    clientB.close();
-    await closeServer(server, io);
+    try {
+      assert.equal(res.status, 201);
+      const received = await Promise.race([bHeard, new Promise((r) => setTimeout(() => r(null), 3000))]);
+      assert.ok(received, 'recipient should receive live message:new');
+      assert.equal(received.payload.forRecipient.alg, 'AES-GCM');
+    } finally {
+      clientA.close();
+      clientB.close();
+      await closeServer(server, io);
+    }
   });
 
   test('socket handshake rejects a missing token', async () => {

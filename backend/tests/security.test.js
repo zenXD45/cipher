@@ -52,6 +52,23 @@ describe('security & hardening', () => {
     assert.equal(res.status, 413);
   });
 
+  test('malformed JSON is rejected with 400', async () => {
+    const app = makeApp();
+    const res = await request(app)
+      .post('/api/auth/login')
+      .set('Content-Type', 'application/json')
+      .send('{"username":');
+    assert.equal(res.status, 400);
+    assert.equal(typeof res.body.error, 'string');
+  });
+
+  test('trust proxy is enabled only in production', () => {
+    const prod = makeApp({ isProduction: true, isTest: false, jwtSecret: 'x' });
+    assert.equal(prod.get('trust proxy'), 1);
+    const testApp = makeApp().get('trust proxy');
+    assert.ok(testApp === undefined || testApp === false);
+  });
+
   test('jwt tokens embed the subject and no extra identity claims', async () => {
     const app = makeApp({ isTest: false });
     // production-like app requires secret via config already set (dev fallback)

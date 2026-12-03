@@ -9,7 +9,7 @@ import initSockets from './sockets/index.js';
 async function main() {
   mongoose.set('strictQuery', true);
   await mongoose.connect(config.mongoUrl, { serverSelectionTimeoutMS: 4000 });
-  console.log(`[db] connected ${config.mongoUrl}`);
+  console.log(`[db] connected ${config.mongoUrl.replace(/\/\/[^@]*@/, '//')}`);
 
   const app = createApp();
   const server = createServer(app);

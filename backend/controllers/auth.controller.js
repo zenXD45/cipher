@@ -8,9 +8,7 @@ const BCRYPT_ROUNDS = 10;
 
 const USERNAME_RE = /^[a-z0-9_-]{3,24}$/;
 
-function bad(message) {
-  return { status: 400, message };
-}
+const DUMMY_HASH = bcrypt.hashSync('cipher-dummy-password', BCRYPT_ROUNDS);
 
 export function sanitizeAvatar(value) {
   if (typeof value !== 'string') return '';
@@ -22,7 +20,9 @@ export function sanitizeAvatar(value) {
   } catch {
     return '';
   }
-  return url.protocol === 'http:' || url.protocol === 'https:' ? trimmed : '';
+  if (url.protocol !== 'https:') return '';
+  if (url.username || url.password) return '';
+  return url.href;
 }
 
 function publicUser(user) {
@@ -67,7 +67,7 @@ export async function signup(req, res) {
     avatar: sanitizeAvatar(req.body.avatar)
   });
 
-  const token = signToken(user._id);
+  const token = signToken(user._id, user.tokenVersion || 0);
   res.status(201).json({ token, user: publicUser(user) });
 }
 
@@ -81,14 +81,18 @@ export function validateUsername(username) {
 export async function login(req, res) {
   const username = typeof req.body.username === 'string' ? req.body.username.trim().toLowerCase() : '';
   const password = typeof req.body.password === 'string' ? req.body.password : '';
-  if (!username || !password) return bad('Username and password are required');
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Username and password are required' });
+  }
 
   const user = await User.findOne({ username });
-  if (!user || !user.passwordHash || !(await bcrypt.compare(password, user.passwordHash))) {
+  const hash = user?.passwordHash || DUMMY_HASH;
+  const ok = await bcrypt.compare(password, hash);
+  if (!user || !user.passwordHash || !ok) {
     return res.status(401).json({ error: 'Wrong username or password' });
   }
 
-  const token = signToken(user._id);
+  const token = signToken(user._id, user.tokenVersion || 0);
   res.json({ token, user: publicUser(user) });
 }
 
@@ -125,7 +129,7 @@ export async function googleLogin(req, res) {
     return res.status(501).json({ error: 'Google sign-in is not configured on this server' });
   }
   const token = req.body?.credential || req.body?.idToken;
-  if (!token) return bad('Google credential is required');
+  if (!token) return res.status(400).json({ error: 'Google credential is required' });
 
   let profile;
   try {
@@ -143,12 +147,22 @@ export async function googleLogin(req, res) {
   if (profile.aud !== config.googleClientId) {
     return res.status(401).json({ error: 'Credential is for a different application' });
   }
+  if (profile.email_verified !== true && profile.email_verified !== 'true') {
+    return res.status(401).json({ error: 'Google account email is not verified' });
+  }
+  if (profile.iss && profile.iss !== 'accounts.google.com' && profile.iss !== 'https://accounts.google.com') {
+    return res.status(401).json({ error: 'Credential was not issued by Google' });
+  }
   const email = String(profile.email || '').toLowerCase();
   const googleId = String(profile.sub);
 
   let user = await User.findOne({ googleId });
-  if (!user && email) user = await User.findOne({ email });
   if (!user) {
+    if (email && (await User.exists({ email }))) {
+      return res
+        .status(409)
+        .json({ error: 'That email is already registered. Sign in with your password.' });
+    }
     const username = email
       ? email.split('@')[0].replace(/[^a-z0-9_-]/g, '').slice(0, 24) || 'user'
       : `user${googleId.slice(0, 8)}`;
@@ -161,10 +175,32 @@ export async function googleLogin(req, res) {
       { _id: user._id },
       { $set: { googleId, email: email || undefined } }
     );
-  } else if (!user.googleId) {
-    await User.updateOne({ _id: user._id }, { $set: { googleId } });
   }
 
-  const jwt = signToken(user._id);
+  const jwt = signToken(user._id, user.tokenVersion || 0);
   res.json({ token: jwt, user: publicUser(user) });
+}
+
+export async function logout(req, res) {
+  await User.updateOne({ _id: req.userId }, { $inc: { tokenVersion: 1 } });
+  res.json({ ok: true });
+}
+
+export async function changePassword(req, res) {
+  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (newPassword.length < 8 || newPassword.length > 72) {
+    return res.status(400).json({ error: 'Password must be 8–72 characters' });
+  }
+  if (!req.user.passwordHash) {
+    return res.status(400).json({ error: 'This account uses Google sign-in' });
+  }
+  if (!(await bcrypt.compare(currentPassword, req.user.passwordHash))) {
+    return res.status(401).json({ error: 'Current password is incorrect' });
+  }
+
+  const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
+  const tokenVersion = (req.user.tokenVersion || 0) + 1;
+  await User.updateOne({ _id: req.userId }, { $set: { passwordHash }, $inc: { tokenVersion: 1 } });
+  res.json({ token: signToken(req.userId, tokenVersion) });
 }

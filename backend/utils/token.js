@@ -3,8 +3,13 @@ import config from '../config/index.js';
 
 const algorithm = 'HS256';
 
-export function signToken(userId) {
-  return jwt.sign({ sub: String(userId), iat: Math.floor(Date.now() / 1000) }, config.jwtSecret, {
+export function signToken(userId, tokenVersion = 0) {
+  const payload = {
+    sub: String(userId),
+    tv: Number(tokenVersion) || 0,
+    iat: Math.floor(Date.now() / 1000)
+  };
+  return jwt.sign(payload, config.jwtSecret, {
     algorithm,
     expiresIn: `${config.jwtTtlDays}d`
   });

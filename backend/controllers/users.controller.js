@@ -1,4 +1,10 @@
+import bcrypt from 'bcryptjs';
+import mongoose from 'mongoose';
 import { User } from '../models/User.js';
+import { Message } from '../models/Message.js';
+import { Invite } from '../models/Invite.js';
+import { Connection } from '../models/Connection.js';
+import { canAccessPeer } from '../utils/access.js';
 import { sanitizeAvatar, validateUsername } from './auth.controller.js';
 
 function profileFor(user) {
@@ -14,31 +20,16 @@ function profileFor(user) {
   };
 }
 
-export async function searchUsers(req, res) {
-  const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
-  const filter = { _id: { $ne: req.userId } };
-  if (q) filter.username = { $regex: `^${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, $options: 'i' };
-
-  const users = await User.find(filter)
-    .select('username avatar activeKey createdAt')
-    .sort({ username: 1 })
-    .limit(25)
-    .lean();
-
-  res.json({
-    users: users.map((u) => ({
-      id: String(u._id),
-      username: u.username,
-      avatar: u.avatar || '',
-      hasKey: Boolean(u.activeKey)
-    })),
-    total: users.length
-  });
-}
-
 export async function getUser(req, res) {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'No such user' });
   const user = await User.findById(req.params.id).select('username avatar activeKey createdAt').lean();
   if (!user) return res.status(404).json({ error: 'No such user' });
+
+  if (String(user._id) !== req.userId) {
+    const access = await canAccessPeer(req.userId, user._id);
+    if (access !== 'ok') return res.status(403).json({ error: 'You are not connected to this user' });
+  }
+
   res.json({ user: profileFor(user) });
 }
 
@@ -58,4 +49,21 @@ export async function updateAccount(req, res) {
 
   const user = await User.findByIdAndUpdate(req.userId, { $set: patch }, { new: true }).lean();
   res.json({ user: { id: String(user._id), username: user.username, avatar: user.avatar || '' } });
+}
+
+export async function deleteAccount(req, res) {
+  if (req.user.passwordHash) {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!(await bcrypt.compare(password, req.user.passwordHash))) {
+      return res.status(401).json({ error: 'Password is incorrect' });
+    }
+  } else if (req.body?.confirmUsername !== req.user.username) {
+    return res.status(400).json({ error: 'Type your username to confirm deletion' });
+  }
+
+  await Invite.deleteMany({ $or: [{ creatorId: req.userId }, { usedBy: req.userId }] });
+  await Connection.deleteMany({ $or: [{ a: req.userId }, { b: req.userId }] });
+  await Message.deleteMany({ $or: [{ senderId: req.userId }, { recipientId: req.userId }] });
+  await User.deleteOne({ _id: req.userId });
+  res.json({ ok: true });
 }

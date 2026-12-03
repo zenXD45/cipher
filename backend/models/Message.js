@@ -17,6 +17,7 @@ const messageSchema = new mongoose.Schema({
     forRecipient: { type: sealedCopySchema, required: true }
   },
   keyId: { type: String, match: /^[0-9a-f]{64}$/ },
+  nonce: { type: String },
   readAt: { type: Date, default: null, index: true },
   createdAt: { type: Date, default: Date.now, index: true }
 });

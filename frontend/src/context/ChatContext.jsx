@@ -64,6 +64,7 @@ export function ChatProvider({ children }) {
         setHasOlder(thread.messages.length === 30);
         await markUnreadInThread(thread.messages);
       } catch (err) {
+        setPeer(null);
         setLoadError(err.message);
       } finally {
         setBusy(false);
@@ -94,7 +95,7 @@ export function ChatProvider({ children }) {
 
   const send = useCallback(
     async (text) => {
-      if (!peer || !ownKeys || busy) return false;
+      if (!peer || !ownKeys || !user || busy) return false;
       if (!peer.publicKey) {
         setSendError('Recipient has not set up encryption yet');
         return false;
@@ -102,7 +103,10 @@ export function ChatProvider({ children }) {
       setBusy(true);
       setSendError(null);
       try {
-        const sealed = await sealMessage(text, ownKeys.publicKey, peer.publicKey);
+        const sealed = await sealMessage(text, ownKeys.publicKey, peer.publicKey, {
+          senderId: user.id,
+          recipientId: peer.id
+        });
         const { message } = await api.sendMessage(peer.id, { ...sealed });
         if (!socketRef.current?.connected) {
           setMessages((prev) => [...prev, message]);
@@ -116,7 +120,7 @@ export function ChatProvider({ children }) {
         setBusy(false);
       }
     },
-    [peer, ownKeys, busy, refreshConversations]
+    [peer, ownKeys, user, busy, refreshConversations]
   );
 
   const emitTyping = useCallback(

@@ -59,6 +59,22 @@ async function main() {
     check('alice key stored', (await putKey(alice.token)).status === 201);
     check('bob key stored', (await putKey(bob.token)).status === 201);
 
+    const createdInvite = await fetch(api(port, '/invites'), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${alice.token}` }
+    });
+    const { invite } = await createdInvite.json();
+    const accepted = await fetch(api(port, '/invites/accept'), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bob.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ token: invite.token })
+    });
+    const acceptedJson = await accepted.json();
+    check(
+      'invite accepted before messaging',
+      createdInvite.status === 201 && accepted.status === 200 && acceptedJson.peer?.id === alice.user.id
+    );
+
     const bobProfile = await fetch(api(port, `/users/${bob.user.id}`), {
       headers: { authorization: `Bearer ${alice.token}` }
     });
@@ -72,7 +88,8 @@ async function main() {
       body: JSON.stringify({
         forSender: sealed(),
         forRecipient: sealed(),
-        keyId: bobFingerprint
+        keyId: bobFingerprint,
+        nonce: crypto.randomBytes(16).toString('base64')
       })
     });
     check('encrypted send', sent.status === 201);

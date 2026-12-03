@@ -1,6 +1,6 @@
 # Cipher
 
-A meeting-ground chat app with end-to-end encryption in the browser. Messages are sealed
+An invite-only chat app with end-to-end encryption in the browser. Messages are sealed
 twice — once for the sender, once for the recipient — with AES-256-GCM content keys wrapped
 by RSA-OAEP. The server stores opaque ciphertext blobs and never sees a plaintext message.
 
@@ -61,6 +61,9 @@ cd backend && npm run browser:test  # full browser E2E (Chromium)
 - Content keys are generated per message and never transmitted; AES-GCM keys live only
   inside the browser's WebCrypto context.
 - The server holds no private keys and stores ciphertext only (`forSender`, `forRecipient`).
+- New messages are AES-GCM-authenticated with additional data binding the sender, recipient,
+  recipient key id and a random per-message nonce, so the server cannot silently re-attribute
+  or alter a stored message. Legacy messages without a nonce are readable but not sender-bound.
 - Each account holds an RSA-OAEP keypair in IndexedDB under `keyPair:<userId>`.
   A different browser/device is a different identity and shows
   "encrypted for a different device" instead of plaintext.

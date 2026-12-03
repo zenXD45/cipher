@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
+import { Fingerprint } from 'lucide-react';
 import Avatar from './Avatar.jsx';
 import Icon from './Icon.jsx';
+import { Button } from './ui/button.jsx';
+import { Textarea } from './ui/textarea.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useChat } from '../context/ChatContext.jsx';
-import { MAX_MESSAGE_CHARS, openMessage } from '../lib/crypto.js';
+import { MAX_MESSAGE_CHARS, buildAad, openMessage } from '../lib/crypto.js';
+
+const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
 function timeLabel(value) {
   const date = new Date(value);
@@ -16,9 +21,38 @@ function timeLabel(value) {
   return date.toLocaleDateString([], { day: 'numeric', month: 'short' });
 }
 
-function MessageRow({ message, privateKey }) {
+// Group consecutive messages from the same sender within five minutes.
+function groupRuns(messages) {
+  return messages.map((message, index) => {
+    const prev = messages[index - 1];
+    const next = messages[index + 1];
+    const near = (other) =>
+      other &&
+      other.mine === message.mine &&
+      Math.abs(new Date(message.createdAt) - new Date(other.createdAt)) < GROUP_WINDOW_MS;
+    const follows = Boolean(near(prev));
+    const continues = Boolean(near(next));
+    return {
+      message,
+      follows,
+      group: follows ? (continues ? 'mid' : 'last') : continues ? 'first' : 'last'
+    };
+  });
+}
+
+function MessageRow({ message, privateKey, group, follows, index }) {
+  const { user } = useAuth();
+  const { peer } = useChat();
   const [dossierOpen, setDossierOpen] = useState(false);
   const [body, setBody] = useState(null);
+
+  // Thread docs omit participant ids, so infer them from direction when absent.
+  const senderId = message.senderId || (message.mine ? user?.id : peer?.id);
+  const recipientId = message.recipientId || (message.mine ? peer?.id : user?.id);
+  const aad =
+    message.nonce && message.keyId
+      ? buildAad({ senderId, recipientId, keyId: message.keyId, nonce: message.nonce })
+      : null;
 
   useEffect(() => {
     let active = true;
@@ -28,13 +62,13 @@ function MessageRow({ message, privateKey }) {
       return undefined;
     }
     const copy = message.mine ? message.payload?.forSender : message.payload?.forRecipient;
-    openMessage(copy, privateKey).then((result) => {
+    openMessage(copy, privateKey, aad).then((result) => {
       if (active) setBody(result);
     });
     return () => {
       active = false;
     };
-  }, [message, privateKey]);
+  }, [message, privateKey, aad]);
 
   const preview =
     body?.text ??
@@ -44,20 +78,40 @@ function MessageRow({ message, privateKey }) {
         ? 'encrypted for a different device'
         : 'decrypting…');
 
+  const bubbleClass = [
+    'message-bubble relative max-w-[86%] min-[861px]:max-w-[min(72%,540px)] rounded-[14px] border px-[14px] py-[11px] shadow-none animate-bubble-in [animation-delay:calc(var(--i,0)*var(--stagger))]',
+    message.mine
+      ? 'is-mine self-end border-accent-line bg-accent-soft text-ink [animation-duration:160ms]'
+      : 'is-theirs self-start border-line bg-surface-2 text-ink',
+    group === 'last' ? (message.mine ? 'rounded-br-[4px]' : 'rounded-bl-[4px]') : '',
+    index === 0 ? 'mt-0' : follows ? 'mt-2' : 'mt-[18px]'
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   return (
     <article
-      className={`message-bubble ${message.mine ? 'is-mine' : 'is-theirs'}`}
+      className={bubbleClass}
+      data-group={group}
       aria-label={message.mine ? 'You' : 'Them'}
+      style={index < 4 ? { '--i': index } : undefined}
     >
-      <div className="bubble-text">{preview}</div>
-      <footer className="bubble-meta">
+      <div className="bubble-text whitespace-pre-wrap break-words font-serif text-[16.5px] leading-[1.55]">
+        {preview}
+      </div>
+      <footer className="bubble-meta mt-[6px] flex flex-nowrap items-center gap-2 whitespace-nowrap text-[11.5px] leading-[1.3] text-ink-faint tabular">
         <time className="message-time" dateTime={new Date(message.createdAt).toISOString()}>
           {timeLabel(message.createdAt)}
         </time>
-        {body?.text ? <span className="bubble-status">Decrypted in browser</span> : null}
+        {body?.text ? (
+          <span className="inline-flex items-center text-accent-text" title="Decrypted in browser">
+            <Icon name="lock" size={11} strokeWidth={2} />
+            <span className="sr-only">Decrypted in browser</span>
+          </span>
+        ) : null}
         {message.mine ? (
           <span
-            className={`read-receipt ${message.read ? 'is-read' : ''}`}
+            className={`read-receipt w-[44px] text-right ${message.read ? 'is-read font-semibold text-accent-text' : ''}`}
             data-read={message.read ? 'true' : 'false'}
           >
             {message.read ? '✓ read' : '✓ sent'}
@@ -65,30 +119,43 @@ function MessageRow({ message, privateKey }) {
         ) : null}
         <button
           type="button"
-          className="dossier-toggle"
+          className="dossier-toggle ml-auto inline-flex h-6 w-6 items-center justify-center rounded-[6px] text-ink-faint transition-colors hover:bg-surface-3 hover:text-ink focus-visible:ring-1 focus-visible:ring-brand"
           aria-expanded={dossierOpen}
+          title="cipher dossier"
           onClick={() => setDossierOpen((v) => !v)}
         >
-          cipher dossier
+          <Fingerprint size={13} aria-hidden="true" />
+          <span className="sr-only">cipher dossier</span>
         </button>
       </footer>
       {dossierOpen ? (
-        <dl className="cipher-dossier">
+        <dl className="cipher-dossier mt-2.5 grid gap-1.5 rounded-[9px] border border-line-soft bg-bg p-3 text-[12px] leading-[1.5]">
           <div>
-            <dt>Copy</dt>
-            <dd>{message.mine ? 'forSender' : 'forRecipient'}</dd>
+            <dt className="shrink-0 whitespace-nowrap font-semibold text-ink-faint">Copy</dt>
+            <dd className="min-w-0 text-right text-ink-muted">{message.mine ? 'forSender' : 'forRecipient'}</dd>
           </div>
           <div>
-            <dt>Algorithm</dt>
-            <dd>{message.payload?.forSender?.alg || 'AES-GCM'}</dd>
+            <dt className="shrink-0 whitespace-nowrap font-semibold text-ink-faint">Algorithm</dt>
+            <dd className="min-w-0 text-right text-ink-muted">{message.payload?.forSender?.alg || 'AES-GCM'}</dd>
           </div>
           <div>
-            <dt>Content key</dt>
-            <dd>wrapped with RSA-OAEP · key id {message.keyId ? `${message.keyId.slice(0, 12)}…` : 'none'}</dd>
+            <dt className="shrink-0 whitespace-nowrap font-semibold text-ink-faint">Content key</dt>
+            <dd className="min-w-0 text-right text-ink-muted">
+              wrapped with RSA-OAEP ·{' '}
+              <span className="font-mono text-[11.5px] tracking-[0.02em]">
+                key id {message.keyId ? `${message.keyId.slice(0, 12)}…` : 'none'}
+              </span>
+            </dd>
           </div>
           <div>
-            <dt>Storage</dt>
-            <dd>
+            <dt className="shrink-0 whitespace-nowrap font-semibold text-ink-faint">Authenticity</dt>
+            <dd className="min-w-0 text-right text-ink-muted">
+              {message.nonce ? 'sender-bound (AAD)' : 'legacy — not sender-bound'}
+            </dd>
+          </div>
+          <div>
+            <dt className="shrink-0 whitespace-nowrap font-semibold text-ink-faint">Storage</dt>
+            <dd className="min-w-0 text-right text-ink-muted">
               {message.payload?.forSender?.ct?.length} bytes for you ·{' '}
               {message.payload?.forRecipient?.ct?.length} bytes for them
             </dd>
@@ -144,64 +211,124 @@ export default function ChatWindow() {
 
   if (!peer) {
     return (
-      <section className="chat-window chat-empty" aria-label="Conversation">
-        <div className="empty-mark" aria-hidden="true"><Icon name="lock" size={40} /></div>
-        <h2>Choose a conversation</h2>
-        <p>Messages you send are sealed twice — for you and for the person you write to.</p>
+      <section
+        className="chat-window chat-empty flex h-full w-full min-w-0 flex-col rounded-none bg-transparent shadow-none"
+        aria-label="Conversation"
+      >
+        <div className="grain relative isolate flex flex-1 flex-col items-center justify-center gap-3 px-8 text-center">
+          <span
+            className="flex h-16 w-16 items-center justify-center rounded-full border border-line-strong text-brand"
+            aria-hidden="true"
+          >
+            <Icon name="lock" size={26} strokeWidth={1.6} />
+          </span>
+          <h2 className="text-[22px] leading-[1.25] tracking-[-0.01em] text-ink">Choose a conversation</h2>
+          <p className="max-w-[380px] font-sans text-[14px] leading-relaxed text-ink-muted">
+            Invite someone to start a private conversation, or choose one from the list.
+          </p>
+        </div>
       </section>
     );
   }
 
   const count = text.length;
+  const runs = groupRuns(messages);
 
   return (
-    <section className="chat-window" aria-label={`Conversation with ${peer.username}`}>
-      <header className="chat-header">
-        <button type="button" className="icon-btn back-btn" aria-label="Back to conversations" onClick={closePeer}>
+    <section
+      className="chat-window flex h-full w-full min-w-0 flex-col overflow-hidden rounded-none bg-transparent shadow-none"
+      aria-label={`Conversation with ${peer.username}`}
+    >
+      <header className="chat-header flex h-[52px] shrink-0 items-center gap-2.5 border-b border-line px-4 py-0 min-[861px]:h-[60px] min-[861px]:px-5">
+        <button
+          type="button"
+          className="icon-btn back-btn inline-flex h-8 w-8 items-center justify-center rounded-[8px] text-ink-muted hover:bg-surface-2 hover:text-ink min-[861px]:hidden"
+          aria-label="Back to conversations"
+          onClick={closePeer}
+        >
           <Icon name="back" size={18} />
         </button>
-        <Avatar name={peer.username} src={peer.avatar} size={34} />
-        <div className="chat-title">
-          <h2>{peer.username}</h2>
-          <p className="chat-subtitle">
-            {isPeerTyping ? <span className="typing-hint">typing…</span> : 'direct message'}
+        <Avatar name={peer.username} src={peer.avatar} size={28} />
+        <div className="chat-title min-w-0 flex-1">
+          <h2 className="truncate text-[17px] leading-[1.25] tracking-[-0.01em] text-ink">{peer.username}</h2>
+          <p className="chat-subtitle truncate text-[11.5px] leading-[1.3] text-ink-muted">
+            {isPeerTyping ? (
+              <span className="typing-hint font-semibold text-accent-text">typing…</span>
+            ) : (
+              <>
+                <span className="hidden sm:inline">direct message · </span>
+                decrypted in this browser
+              </>
+            )}
           </p>
         </div>
-        <span className="chip chip-e2ee">
-          <Icon name="lock" size={13} />
+        <span className="chip chip-e2ee inline-flex shrink-0 items-center gap-1.5 rounded-full bg-accent-soft px-2.5 py-1 text-[10.5px] font-semibold tracking-[0.02em] text-accent-text">
+          <Icon name="lock" size={11} strokeWidth={2} />
           E2EE Active
         </span>
       </header>
 
-      <div className="chat-body">
-        {loadError ? <p className="inline-error" role="alert">{loadError}</p> : null}
-        <div className="message-list" ref={listRef}>
+      <div className="chat-body relative flex min-h-0 flex-1 flex-col">
+        {loadError ? (
+          <p className="inline-error bg-danger-soft px-5 py-2 text-[13px] text-danger" role="alert">
+            {loadError}
+          </p>
+        ) : null}
+        <div
+          className="message-list mx-auto flex h-auto min-h-0 w-full max-w-[760px] flex-1 flex-col gap-0 overflow-y-auto px-5 py-5"
+          ref={listRef}
+        >
           {messages.length === 0 && !busy ? (
-            <p className="thread-empty">
-              No messages yet. Say something — it will only ever exist encrypted.
-            </p>
+            <div className="thread-empty grain m-auto flex max-w-[380px] flex-col items-center gap-3 px-6 text-center">
+              <span
+                className="flex h-16 w-16 items-center justify-center rounded-full border border-line-strong text-brand"
+                aria-hidden="true"
+              >
+                <Icon name="lock" size={24} strokeWidth={1.6} />
+              </span>
+              <p className="font-serif text-[17px] leading-[1.45] text-ink-muted">
+                No messages yet. Say something — it will only ever exist encrypted.
+              </p>
+            </div>
           ) : null}
           {hasOlder ? (
-            <button type="button" className="load-older" onClick={loadOlder}>
+            <button
+              type="button"
+              className="load-older mb-3 self-center rounded-[9px] px-3 py-1.5 text-[12.5px] font-semibold text-accent-text transition-colors hover:bg-accent-soft"
+              onClick={loadOlder}
+            >
               Load earlier messages
             </button>
           ) : null}
-          {messages.map((m) => (
-            <MessageRow key={m.id} message={m} privateKey={ownKeys?.privateKey} />
+          {runs.map(({ message, group, follows }, index) => (
+            <MessageRow
+              key={message.id}
+              message={message}
+              privateKey={ownKeys?.privateKey}
+              group={group}
+              follows={follows}
+              index={index}
+            />
           ))}
         </div>
       </div>
 
-      <form className="composer" onSubmit={handleSend}>
-        <label className="composer-field">
-          <span className="hidden-label">Message</span>
-          <textarea
+      <form
+        className="composer flex shrink-0 items-end gap-2.5 border-t border-line-soft px-3 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
+        onSubmit={handleSend}
+      >
+        <label className="composer-field relative flex min-w-0 flex-1 items-end rounded-[9px] border border-line-control bg-bg px-3 py-2 transition-[border-color,box-shadow] duration-[120ms] ease-out focus-within:border-brand focus-within:ring-1 focus-within:ring-brand">
+          <span className="sr-only">Message</span>
+          {/* Global :focus-visible is unlayered and would beat the utilities, so the field wrapper carries the focus ring. */}
+          <Textarea
             name="message"
             rows={1}
             value={text}
             maxLength={MAX_MESSAGE_CHARS}
             placeholder="Message"
             aria-label="Message"
+            style={{ outline: 'none' }}
+            className="max-h-[140px] min-h-[24px] resize-none border-0 bg-transparent p-0 pr-12 text-[16px] leading-6 text-ink shadow-none placeholder:text-ink-faint focus-visible:border-transparent focus-visible:shadow-none focus-visible:ring-0 min-[861px]:text-[14.5px]"
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
@@ -210,13 +337,27 @@ export default function ChatWindow() {
             }}
             onChange={(e) => handleChange(e.target.value)}
           />
-          {count > 0 ? <span className="char-count">{count}/{MAX_MESSAGE_CHARS}</span> : null}
+          {count > 0 ? (
+            <span className="char-count pointer-events-none absolute right-2.5 bottom-1.5 text-[11px] leading-none text-ink-faint tabular">
+              {count}/{MAX_MESSAGE_CHARS}
+            </span>
+          ) : null}
         </label>
-        <button className="btn send-btn" type="submit" disabled={busy || text.length === 0} aria-label="Send message">
+        <Button
+          type="submit"
+          size="icon"
+          className="send-btn h-10 w-10 shrink-0 rounded-full border-0 bg-brand p-0 text-primary-foreground shadow-none hover:bg-[var(--accent-hover)] disabled:bg-transparent disabled:text-ink-faint disabled:opacity-100"
+          disabled={busy || text.length === 0}
+          aria-label="Send message"
+        >
           {busy ? '…' : <Icon name="send" size={18} />}
-        </button>
+        </Button>
       </form>
-      {sendError ? <p className="inline-error composer-error" role="alert">{sendError}</p> : null}
+      {sendError ? (
+        <p className="inline-error composer-error bg-danger-soft px-5 py-2 text-[13px] text-danger" role="alert">
+          {sendError}
+        </p>
+      ) : null}
     </section>
   );
 }

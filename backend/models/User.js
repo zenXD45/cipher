@@ -23,13 +23,12 @@ const userSchema = new mongoose.Schema(
     passwordHash: { type: String },
     googleId: { type: String, unique: true, sparse: true },
     avatar: { type: String, default: '' },
+    tokenVersion: { type: Number, default: 0 },
     activeKey: { type: activeKeySchema, default: undefined },
     createdAt: { type: Date, default: Date.now }
   },
   { minimize: false }
 );
-
-userSchema.index({ username: 'text' });
 
 userSchema.set('toJSON', {
   virtuals: true,

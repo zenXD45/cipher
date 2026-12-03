@@ -12,7 +12,7 @@ export default function Avatar({ name, src, size = 40, className = '' }) {
   const initialsText = initials(label);
   return (
     <span
-      className={`avatar ${className}`}
+      className={`inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full border border-line bg-accent-soft font-serif font-bold tracking-[0.02em] text-brand select-none ${className}`}
       style={{
         width: size,
         height: size,
@@ -23,9 +23,15 @@ export default function Avatar({ name, src, size = 40, className = '' }) {
       role="img"
     >
       {src ? (
-        <img src={src} alt="" loading="lazy" />
+        <img
+          src={src}
+          alt=""
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          className="block size-full object-cover"
+        />
       ) : (
-        <span className="avatar-initials">{initialsText}</span>
+        <span aria-hidden="true">{initialsText}</span>
       )}
     </span>
   );

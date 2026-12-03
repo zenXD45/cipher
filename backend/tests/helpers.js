@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 import request from 'supertest';
 import { createApp } from '../app.js';
+import { Message } from '../models/Message.js';
 
 export const TEST_DB_URL =
   process.env.TEST_MONGODB_URL || 'mongodb://127.0.0.1:27017/cipher_test';
@@ -57,4 +58,47 @@ export async function attachKey(app, token, spki = fakeSpki()) {
     .send({ spki });
   if (res.status !== 201) throw new Error(`attach key failed: ${res.status} ${res.body?.error}`);
   return res.body;
+}
+
+export function sha256(value) {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+export async function createInvite(app, user) {
+  const res = await request(app)
+    .post('/api/invites')
+    .set('Authorization', `Bearer ${user.token}`);
+  if (res.status !== 201) throw new Error(`create invite failed: ${res.status} ${res.body?.error}`);
+  const { id, token, expiresAt } = res.body.invite;
+  return { id, token, expiresAt };
+}
+
+export async function previewInvite(app, token, userToken) {
+  const req = request(app).post('/api/invites/preview').send({ token });
+  if (userToken) req.set('Authorization', `Bearer ${userToken}`);
+  return req;
+}
+
+export async function acceptInvite(app, user, token) {
+  return request(app)
+    .post('/api/invites/accept')
+    .set('Authorization', `Bearer ${user.token}`)
+    .send({ token });
+}
+
+export async function connectPair(app, a, b) {
+  const invite = await createInvite(app, a);
+  const res = await acceptInvite(app, b, invite.token);
+  if (res.status !== 200) throw new Error(`accept invite failed: ${res.status} ${res.body?.error}`);
+  return res.body.peer;
+}
+
+export async function seedLegacyMessage(a, b) {
+  return Message.create({
+    senderId: a.user.id,
+    recipientId: b.user.id,
+    payload: { forSender: sealedOverload(), forRecipient: sealedOverload() },
+    keyId: spkiFingerprint(fakeSpki()),
+    nonce: randBytes(16).toString('base64')
+  });
 }

@@ -10,6 +10,14 @@ All tokens live in `frontend/src/index.css` under `:root` /
 `[data-theme='dark']`. Components must use tokens — no one-off hex values,
 no ad-hoc radii.
 
+The styling layer is Tailwind CSS v4 with shadcn/ui primitives. Tailwind
+tokens are mapped from the CSS variables in `@theme inline` (for example
+`bg-surface`, `text-ink`, `border-line-control`, `bg-brand`), so a theme
+flip re-resolves every utility. Dark mode follows `data-theme="dark"` via
+a custom variant, not a `.dark` class. The imported legacy page CSS sits
+in `@layer components`; new work uses utilities and the shared primitives
+in `src/components/ui/`.
+
 ## Shape — one scale, followed everywhere
 
 | Token | Value | Used by |

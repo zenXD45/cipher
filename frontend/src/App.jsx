@@ -2,12 +2,15 @@ import { useState } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import { ChatProvider } from './context/ChatContext.jsx';
 import ChatLayout from './pages/ChatLayout.jsx';
+import InviteScreen from './pages/InviteScreen.jsx';
 import Login from './pages/Login.jsx';
 import Signup from './pages/Signup.jsx';
+import { forgetInvite } from './lib/invite.js';
 
-function Gate() {
+function Gate({ initialInvite }) {
   const { user, ready } = useAuth();
   const [mode, setMode] = useState('login');
+  const [inviteToken, setInviteToken] = useState(initialInvite ?? null);
 
   if (!ready) {
     return (
@@ -21,18 +24,32 @@ function Gate() {
   if (user) {
     return (
       <ChatProvider>
-        <ChatLayout />
+        {inviteToken ? (
+          <InviteScreen
+            token={inviteToken}
+            onDone={() => {
+              forgetInvite();
+              setInviteToken(null);
+            }}
+          />
+        ) : (
+          <ChatLayout />
+        )}
       </ChatProvider>
     );
   }
 
-  return mode === 'login' ? <Login onSwitch={() => setMode('signup')} /> : <Signup onSwitch={() => setMode('login')} />;
+  return mode === 'login' ? (
+    <Login invite={Boolean(inviteToken)} onSwitch={() => setMode('signup')} />
+  ) : (
+    <Signup invite={Boolean(inviteToken)} onSwitch={() => setMode('login')} />
+  );
 }
 
-export default function App() {
+export default function App({ initialInvite }) {
   return (
     <AuthProvider>
-      <Gate />
+      <Gate initialInvite={initialInvite} />
     </AuthProvider>
   );
 }
