@@ -7,3 +7,6 @@ dist/
 coverage/
 data/
 scripts/.mongodb-binaries/
+# Only README.md belongs on GitHub; keep local design/process notes ignored.
+*.md
+!README.md
