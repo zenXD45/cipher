@@ -16,8 +16,21 @@ function dateLabel(value) {
   return new Date(value).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
-function isActive(invite) {
-  return !invite.usedAt && !invite.revokedAt && new Date(invite.expiresAt) > new Date();
+const STATUS_LABELS = { active: 'Active', used: 'Used', expired: 'Expired', revoked: 'Revoked' };
+
+const STATUS_CLASSES = {
+  active: 'border-accent-line bg-accent-soft text-accent-text',
+  used: 'border-line bg-surface-2 text-ink-muted',
+  expired: 'border-line bg-surface-2 text-ink-faint',
+  revoked: 'border-danger-soft bg-transparent text-danger'
+};
+
+function statusOf(invite) {
+  if (STATUS_LABELS[invite.status]) return invite.status;
+  if (invite.revokedAt) return 'revoked';
+  if (invite.usedAt) return 'used';
+  if (new Date(invite.expiresAt) <= new Date()) return 'expired';
+  return 'active';
 }
 
 export default function InviteDialog({ open, onOpenChange }) {
@@ -74,7 +87,13 @@ export default function InviteDialog({ open, onOpenChange }) {
       const invite = data.invite;
       setCreated(invite);
       setInvites((prev) => [
-        { ...invite, createdAt: new Date().toISOString(), usedAt: null, revokedAt: null },
+        {
+          ...invite,
+          status: 'active',
+          createdAt: new Date().toISOString(),
+          usedAt: null,
+          revokedAt: null
+        },
         ...prev
       ]);
     } catch (err) {
@@ -91,7 +110,13 @@ export default function InviteDialog({ open, onOpenChange }) {
     setError('');
     try {
       await api.revokeInvite(invite.id);
-      setInvites((prev) => prev.filter((item) => item.id !== invite.id));
+      setInvites((prev) =>
+        prev.map((item) =>
+          item.id === invite.id
+            ? { ...item, status: 'revoked', revokedAt: new Date().toISOString() }
+            : item
+        )
+      );
     } catch (err) {
       setError(err.message);
     } finally {
@@ -111,7 +136,6 @@ export default function InviteDialog({ open, onOpenChange }) {
     }
   }
 
-  const activeInvites = invites.filter(isActive);
   const link = created ? `${window.location.origin}/invite/${created.token}` : '';
 
   return (
@@ -219,35 +243,51 @@ export default function InviteDialog({ open, onOpenChange }) {
 
             <section className="space-y-2">
               <h3 className="border-b border-line-soft pb-2 font-sans text-[11px] font-[650] uppercase tracking-[0.09em] text-ink-muted">
-                Active invites
+                Invite history
               </h3>
-              {activeInvites.length ? (
+              {invites.length ? (
                 <ul className="invite-list divide-y divide-line-soft">
-                  {activeInvites.map((invite) => (
-                    <li
-                      key={invite.id}
-                      className="invite-row flex items-center justify-between gap-3 py-2"
-                    >
-                      <span className="text-[12.5px] text-ink-muted">
-                        Created {dateLabel(invite.createdAt)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => revokeInvite(invite)}
-                        disabled={revokingId === invite.id}
-                        aria-label={`Revoke invite from ${dateLabel(invite.createdAt)}`}
-                        className="invite-revoke h-8 rounded-[9px] px-2.5 text-[12.5px] font-semibold text-danger transition-colors hover:bg-danger-soft disabled:opacity-50"
+                  {invites.map((invite) => {
+                    const status = statusOf(invite);
+                    return (
+                      <li
+                        key={invite.id}
+                        className="invite-row flex items-start justify-between gap-3 py-2.5"
                       >
-                        {revokingId === invite.id ? 'Revoking…' : 'Revoke'}
-                      </button>
-                    </li>
-                  ))}
+                        <div className="min-w-0 space-y-1">
+                          <span
+                            className={`invite-status inline-flex rounded-full border px-2 py-0.5 text-[10.5px] font-semibold leading-none ${STATUS_CLASSES[status]}`}
+                          >
+                            {STATUS_LABELS[status]}
+                          </span>
+                          <p className="invite-created text-[12px] leading-snug text-ink-muted">
+                            Created {dateLabel(invite.createdAt)}
+                          </p>
+                          <p className="invite-expires text-[12px] leading-snug text-ink-faint">
+                            Expires {dateLabel(invite.expiresAt)}
+                          </p>
+                        </div>
+                        {status === 'active' ? (
+                          <button
+                            type="button"
+                            onClick={() => revokeInvite(invite)}
+                            disabled={revokingId === invite.id}
+                            aria-label={`Revoke invite from ${dateLabel(invite.createdAt)}`}
+                            className="invite-revoke h-8 shrink-0 rounded-[9px] px-2.5 text-[12.5px] font-semibold text-danger transition-colors hover:bg-danger-soft disabled:opacity-50"
+                          >
+                            {revokingId === invite.id ? 'Revoking…' : 'Revoke'}
+                          </button>
+                        ) : null}
+                      </li>
+                    );
+                  })}
                 </ul>
               ) : (
-                <p className="invite-empty py-2 text-[12.5px] text-ink-faint">No active invites.</p>
+                <p className="invite-empty py-2 text-[12.5px] text-ink-faint">No invites yet.</p>
               )}
               <p className="text-[12px] leading-relaxed text-ink-faint">
-                If a link was forwarded or posted publicly, revoke it here.
+                Only active links can be revoked. If a link was forwarded or posted publicly, revoke
+                it here.
               </p>
             </section>
           </div>

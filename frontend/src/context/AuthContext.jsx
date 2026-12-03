@@ -27,7 +27,13 @@ export function AuthProvider({ children }) {
     } catch {
       /* fingerprint endpoint unavailable — surface below */
     }
-    setUser(storedUser);
+    setUser({
+      ...storedUser,
+      settings: {
+        readReceipts: storedUser.settings?.readReceipts !== false,
+        typingIndicators: storedUser.settings?.typingIndicators !== false
+      }
+    });
   }, []);
 
   useEffect(() => {

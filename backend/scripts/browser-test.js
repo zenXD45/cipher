@@ -157,6 +157,47 @@ async function closeInviteDialog(page) {
   await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'invite dialog closed');
 }
 
+async function settingsSeedExpiredInvite(userId) {
+  const [{ default: mongoose }, { Invite }, { default: crypto }] = await Promise.all([
+    import('mongoose'),
+    import('../models/Invite.js'),
+    import('node:crypto')
+  ]);
+  await mongoose.connect(`mongodb://127.0.0.1:27017/cipher_browser_${suffix}`, {
+    serverSelectionTimeoutMS: 4000
+  });
+  try {
+    await Invite.create({
+      tokenHash: crypto.createHash('sha256').update(crypto.randomBytes(32)).digest('hex'),
+      creatorId: userId,
+      createdAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000),
+      expiresAt: new Date(Date.now() - 60_000)
+    });
+  } finally {
+    await mongoose.disconnect();
+  }
+}
+
+async function settingsSetToggle(page, name, checked) {
+  const selector = `input[name="${name}"]`;
+  const current = await page.$eval(selector, (el) => el.checked);
+  if (current !== checked) await page.click(selector);
+  await waitFor(
+    page,
+    () => page.$eval(selector, (el, value) => el.checked === value, checked),
+    4000,
+    `${name} checked`
+  );
+  // Let the PUT land before the next toggle; a stale "Saved." must not pass the race.
+  await pwd(700);
+  await waitFor(
+    page,
+    () => page.$eval('.settings-status', (el) => el.textContent.trim() === 'Saved.'),
+    8000,
+    `${name} saved`
+  );
+}
+
 function isThirdPartyConsoleError(text) {
   return /Failed to load resource|net::ERR|example\.org/.test(text);
 }
@@ -952,10 +993,30 @@ step = 'security: revoke'
   const revokeUrl = await createInvite(page);
   const revokeToken = revokeUrl.split('/invite/')[1] || '';
   page.once('dialog', (d) => d.accept().catch(() => {}));
+  const activeBeforeRevoke = await page.$$eval(
+    '.invite-row',
+    (els) => els.filter((el) => el.querySelector('.invite-revoke')).length
+  );
   await page.click('.invite-revoke');
   check(
     'revoked invite leaves the active list',
-    await waitFor(page, () => page.$$eval('.invite-row', (els) => els.length === 1), 8000, 'revoked row removed')
+    await waitFor(
+      page,
+      () =>
+        page.$$eval(
+          '.invite-row',
+          (els, before) => els.filter((el) => el.querySelector('.invite-revoke')).length === before - 1,
+          activeBeforeRevoke
+        ),
+      8000,
+      'one fewer active revoke button'
+    )
+  );
+  check(
+    'revoked invite remains in history as Revoked',
+    await page.$$eval('.invite-row .invite-status', (els) =>
+      els.some((el) => el.textContent.trim() === 'Revoked')
+    )
   );
   await closeInviteDialog(page);
 
@@ -1229,6 +1290,82 @@ step = 'key warning'
     JSON.stringify(signupLabels)
   );
   await ctxD.close();
+
+  step = 'settings: privacy toggles'
+  await page.click('button[aria-label="Settings"]');
+  await waitFor(page, () => page.$('[role="dialog"]'), 6000, 'settings dialog');
+  check(
+    'privacy toggles default to on',
+    (await page.$eval('input[name="readReceipts"]', (el) => el.checked)) &&
+      (await page.$eval('input[name="typingIndicators"]', (el) => el.checked))
+  );
+  await settingsSetToggle(page, 'readReceipts', false);
+  await settingsSetToggle(page, 'typingIndicators', false);
+  const storedSettings = await page.evaluate(async () => {
+    const token = localStorage.getItem('cipher:token');
+    const res = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
+    return (await res.json()).user.settings;
+  });
+  check(
+    'privacy settings persist on the server',
+    storedSettings.readReceipts === false && storedSettings.typingIndicators === false,
+    JSON.stringify(storedSettings)
+  );
+  await clickButton(page, 'Close');
+  await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'settings closed');
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await settle(page);
+  await waitFor(page, () => page.$('.sidebar .wordmark'), 12000, 'shell after settings reload');
+  await page.click('button[aria-label="Settings"]');
+  await waitFor(page, () => page.$('[role="dialog"]'), 6000, 'settings dialog after reload');
+  check(
+    'privacy toggles stay off after reload',
+    !(await page.$eval('input[name="readReceipts"]', (el) => el.checked)) &&
+      !(await page.$eval('input[name="typingIndicators"]', (el) => el.checked))
+  );
+  await clickButton(page, 'Close');
+  await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'settings closed after reload');
+
+  step = 'settings: invite history'
+  const settingsUserId = await page.evaluate(async () => {
+    const token = localStorage.getItem('cipher:token');
+    const res = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
+    return (await res.json()).user.id;
+  });
+  await settingsSeedExpiredInvite(settingsUserId);
+  await createInvite(page);
+  const historyLabels = await waitFor(
+    page,
+    async () => {
+      const labels = await page.$$eval('.invite-row .invite-status', (els) =>
+        els.map((el) => el.textContent.trim())
+      );
+      return ['Active', 'Used', 'Expired', 'Revoked'].every((label) => labels.includes(label))
+        ? labels
+        : null;
+    },
+    8000,
+    'invite history statuses'
+  );
+  check('invite history shows used/expired/revoked rows', Boolean(historyLabels), JSON.stringify(historyLabels));
+  const historyRevoke = await page.$$eval('.invite-row', (els) => ({
+    active: els.filter((el) => el.querySelector('.invite-status')?.textContent.trim() === 'Active')
+      .length,
+    buttons: els.filter((el) => el.querySelector('.invite-revoke')).length
+  }));
+  check(
+    'only active invites can be revoked',
+    historyRevoke.active >= 1 && historyRevoke.buttons === historyRevoke.active,
+    JSON.stringify(historyRevoke)
+  );
+  check(
+    'invite history rows show created and expiry dates',
+    await page.$$eval('.invite-row', (els) =>
+      els.every((el) => /Created/.test(el.textContent) && /Expires/.test(el.textContent))
+    )
+  );
+  await closeInviteDialog(page);
 
 step = "console audit"
   const consoleOnlyErrors = [...consoleErrors, ...bConsoleErrors, ...eConsoleErrors].filter(

@@ -118,6 +118,7 @@ export function createApp(overrides = {}) {
   api.post('/auth/google', auth.googleLogin);
 
   api.get('/auth/me', requireAuth, auth.me);
+  api.put('/auth/settings', requireAuth, auth.updateSettings);
   api.put('/auth/keys', requireAuth, auth.storeKey);
   api.post('/auth/logout', requireAuth, auth.logout);
   api.put('/auth/password', requireAuth, auth.changePassword);
