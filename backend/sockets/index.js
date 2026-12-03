@@ -52,6 +52,16 @@ export default function initSockets(io) {
       while (times.length && now - times[0] >= TYPING_WINDOW_MS) times.shift();
       if (times.length >= TYPING_MAX) return;
       times.push(now);
+
+      // Checked after the rate limit so a flood costs at most one lookup per relayed event.
+      let sender;
+      try {
+        sender = await User.findById(socket.userId).select('settings.typingIndicators').lean();
+      } catch {
+        return;
+      }
+      if (sender?.settings?.typingIndicators === false) return;
+
       socket.to(`user:${to}`).emit('typing', { from: socket.userId, state: Boolean(state) });
     });
   });

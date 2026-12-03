@@ -9,6 +9,14 @@ const activeKeySchema = new mongoose.Schema(
   { _id: false }
 );
 
+const settingsSchema = new mongoose.Schema(
+  {
+    readReceipts: { type: Boolean, default: true },
+    typingIndicators: { type: Boolean, default: true }
+  },
+  { _id: false }
+);
+
 const userSchema = new mongoose.Schema(
   {
     username: {
@@ -24,6 +32,7 @@ const userSchema = new mongoose.Schema(
     googleId: { type: String, unique: true, sparse: true },
     avatar: { type: String, default: '' },
     tokenVersion: { type: Number, default: 0 },
+    settings: { type: settingsSchema, default: () => ({}) },
     activeKey: { type: activeKeySchema, default: undefined },
     createdAt: { type: Date, default: Date.now }
   },

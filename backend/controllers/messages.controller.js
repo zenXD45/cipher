@@ -145,6 +145,9 @@ export async function getThread(req, res) {
   }
   const limit = Math.min(Math.max(Number(req.query.limit) || THREAD_PAGE, 1), THREAD_MAX);
 
+  const peer = await User.findById(peerId).select('settings.readReceipts').lean();
+  const peerReceipts = peer?.settings?.readReceipts !== false;
+
   const messages = await Message.find(filter).sort({ createdAt: -1, _id: -1 }).limit(limit).lean();
   const docs = messages.reverse().map((m) => ({
     id: String(m._id),
@@ -152,7 +155,7 @@ export async function getThread(req, res) {
     payload: m.payload,
     keyId: m.keyId || '',
     nonce: m.nonce || '',
-    read: Boolean(m.readAt),
+    read: Boolean(m.readAt) && (String(m.senderId) !== req.userId || peerReceipts),
     createdAt: m.createdAt
   }));
 
@@ -249,7 +252,8 @@ export async function markRead(req, res) {
   if (!message.readAt) {
     message.readAt = new Date();
     await message.save();
-    if (req.app.get('io')) {
+    const receiptsOff = req.user?.settings?.readReceipts === false;
+    if (req.app.get('io') && !receiptsOff) {
       req.app.get('io')
         .to(`user:${message.senderId}`)
         .emit('read:update', { id: String(message._id), readAt: message.readAt });

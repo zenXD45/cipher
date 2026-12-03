@@ -25,6 +25,13 @@ export function sanitizeAvatar(value) {
   return url.href;
 }
 
+export function userSettings(user) {
+  return {
+    readReceipts: user?.settings?.readReceipts !== false,
+    typingIndicators: user?.settings?.typingIndicators !== false
+  };
+}
+
 function publicUser(user) {
   return {
     id: String(user._id),
@@ -32,6 +39,7 @@ function publicUser(user) {
     email: user.email || null,
     avatar: user.avatar || '',
     hasKey: Boolean(user.activeKey),
+    settings: userSettings(user),
     createdAt: user.createdAt
   };
 }
@@ -98,6 +106,32 @@ export async function login(req, res) {
 
 export async function me(req, res) {
   res.json({ user: publicUser(req.user) });
+}
+
+const SETTINGS_KEYS = ['readReceipts', 'typingIndicators'];
+
+export async function updateSettings(req, res) {
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return res.status(400).json({ error: 'Settings must be an object' });
+  }
+  const keys = Object.keys(body);
+  if (keys.length === 0) {
+    return res.status(400).json({ error: 'Provide at least one setting' });
+  }
+  const patch = {};
+  for (const key of keys) {
+    if (!SETTINGS_KEYS.includes(key)) {
+      return res.status(400).json({ error: `Unknown setting "${key}"` });
+    }
+    if (typeof body[key] !== 'boolean') {
+      return res.status(400).json({ error: `${key} must be a boolean` });
+    }
+    patch[`settings.${key}`] = body[key];
+  }
+
+  const user = await User.findByIdAndUpdate(req.userId, { $set: patch }, { new: true }).lean();
+  res.json({ settings: userSettings(user) });
 }
 
 export async function storeKey(req, res) {
