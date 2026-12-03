@@ -40,9 +40,11 @@ database on **MongoDB Atlas (M0)**.
      in at build time)
    - `NODE_VERSION=22` (required by the shadcn/`cn` toolchain)
 
-   `frontend/public/_headers` supplies the CSP and security headers;
-   `frontend/public/_redirects` makes `/invite/*` resolve to the SPA.
-   Both are copied into `dist` by Vite.
+   `frontend/public/_headers` supplies the CSP and security headers and is
+   copied into `dist` by Vite. The SPA fallback already serves `index.html`
+   for `/invite/*`; do **not** add a `_redirects` rule to `/index.html`,
+   because Cloudflare detects it as an infinite loop against
+   `not_found_handling: single-page-application`.
 4. **Wire CORS** — set `FRONTEND_URL` on Render to the exact Pages origin
    (`https://<project>.pages.dev` or your custom domain, no trailing
    slash) and Restart. It is the allowlist for HTTP and WebSocket origins;
