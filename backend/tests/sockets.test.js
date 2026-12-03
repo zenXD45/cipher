@@ -238,6 +238,72 @@ describe('sockets', () => {
     await new Promise((r) => server.close(r));
   });
 
+  test('key rotation reaches peers once, never strangers, and skips unchanged re-uploads', async () => {
+    const app = makeApp();
+    const server = http.createServer(app);
+    const io = new Server(server, { cors: { origin: '*' } });
+    app.set('io', io);
+    initSockets(io);
+    const port = await listen(server);
+
+    const alice = await signup(app, 'key-a');
+    const bob = await signup(app, 'key-b');
+    const stranger = await signup(app, 'key-c');
+    await connectPair(app, alice, bob);
+
+    const firstSpki = fakeSpki();
+    const initial = await request(app)
+      .put('/api/auth/keys')
+      .set('Authorization', `Bearer ${bob.token}`)
+      .send({ spki: firstSpki });
+    assert.equal(initial.status, 201);
+
+    const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
+    const clientC = ioc(`http://127.0.0.1:${port}`, { auth: { token: stranger.token } });
+    await Promise.all([
+      new Promise((r) => clientA.on('connect', r)),
+      new Promise((r) => clientC.on('connect', r))
+    ]);
+
+    const heard = [];
+    const strangerHeard = [];
+    clientA.on('profile:update', (event) => heard.push(event));
+    clientC.on('profile:update', (event) => strangerHeard.push(event));
+
+    try {
+      const rotatedSpki = fakeSpki();
+      const firstEvent = new Promise((r) => clientA.once('profile:update', r));
+      const rotated = await request(app)
+        .put('/api/auth/keys')
+        .set('Authorization', `Bearer ${bob.token}`)
+        .send({ spki: rotatedSpki });
+      assert.equal(rotated.status, 201);
+
+      const event = await Promise.race([firstEvent, new Promise((r) => setTimeout(() => r(null), 2000))]);
+      assert.ok(event, 'connected peer should receive the new key');
+      assert.equal(event.id, bob.user.id);
+      assert.equal(event.username, bob.user.username);
+      assert.equal(event.avatar, '');
+      assert.equal(event.publicKey.spki, rotatedSpki);
+      assert.equal(event.publicKey.fingerprint, spkiFingerprint(rotatedSpki));
+
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(strangerHeard.length, 0, 'stranger must not receive key updates');
+
+      const duplicate = await request(app)
+        .put('/api/auth/keys')
+        .set('Authorization', `Bearer ${bob.token}`)
+        .send({ spki: rotatedSpki });
+      assert.equal(duplicate.status, 201);
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(heard.length, 1, 're-uploading the same key must not emit again');
+    } finally {
+      clientA.close();
+      clientC.close();
+      await closeServer(server, io);
+    }
+  });
+
   test('profile changes reach connected peers but not strangers', async () => {
     const app = makeApp();
     const server = http.createServer(app);
