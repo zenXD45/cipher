@@ -5,8 +5,9 @@
 # JWT_SECRET is generated automatically.
 #
 # FRONTEND_URL is the CORS allowlist for HTTP and the WebSocket handshake:
-# set it to the exact Vercel origin (https://<app>.vercel.app, no trailing
-# slash) after the frontend exists, then Restart.
+# set it to the exact frontend origin (https://<app>.pages.dev or
+# https://<app>.vercel.app, no trailing slash) after the frontend exists,
+# then Restart.
 
 services:
   - type: web

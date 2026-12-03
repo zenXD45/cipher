@@ -22,28 +22,48 @@ cd frontend && npm install && npm run dev   # http://localhost:5173
 
 ## Deploying
 
-Split hosting: API on **Render**, SPA on **Vercel**, database on
-**MongoDB Atlas (M0)**.
+Split hosting: API on **Render**, SPA on **Cloudflare Pages** (or Vercel),
+database on **MongoDB Atlas (M0)**.
 
-1. **Atlas** — create an M0 cluster, a DB user, and Network Access
-   `0.0.0.0/0`. Copy the SRV string:
+1. **Atlas** — create an M0 cluster, a database user, and Network Access.
+   Render’s free plan does not publish fixed egress IPs, so either allow
+   `0.0.0.0/0` with a strong unique password or allowlist Render’s static
+   egress IPs if your plan provides them. Copy the SRV string:
    `mongodb+srv://user:pass@cluster0.xxxxx.mongodb.net/cipher?retryWrites=true&w=majority`
-2. **Vercel** — import this repo with **Root Directory: `frontend`**
-   (build settings come from `frontend/vercel.json`). Add the env var
-   `VITE_API_URL=https://<api>.onrender.com` (no trailing slash) and
-   deploy. It is baked in at build time — changing it requires a
-   redeploy. Empty means same-origin and **breaks** on Vercel.
-3. **Render** — New → Blueprint → this repo (`render.yaml` at the root).
+   URL-encode special characters in the password (`@` → `%40`, etc.).
+2. **Render** — New → Blueprint → this repo (`render.yaml` at the root).
    Set `MONGODB_URL`; `JWT_SECRET` is generated. Health check: `/health`.
-4. **Wire CORS** — set `FRONTEND_URL` on Render to the exact Vercel
-   origin and Restart. It is the allowlist for HTTP and WebSocket
-   origins; only that one origin is accepted.
+3. **Cloudflare Pages** — Workers & Pages → Create → Pages → Connect to
+   Git. Select this repo, set **Root directory: `frontend`**, build
+   command `npm run build`, output directory `dist`, and add:
+   - `VITE_API_URL=https://<api>.onrender.com` (no trailing slash; baked
+     in at build time)
+   - `NODE_VERSION=22` (required by the shadcn/`cn` toolchain)
+
+   `frontend/public/_headers` supplies the CSP and security headers;
+   `frontend/public/_redirects` makes `/invite/*` resolve to the SPA.
+   Both are copied into `dist` by Vite.
+4. **Wire CORS** — set `FRONTEND_URL` on Render to the exact Pages origin
+   (`https://<project>.pages.dev` or your custom domain, no trailing
+   slash) and Restart. It is the allowlist for HTTP and WebSocket origins;
+   only that one origin is accepted.
+5. **Test** — open the Pages URL, sign up two accounts in separate
+   browsers, create an invite, accept it, send a message. Then open
+   `/invite/<token>` directly to verify the rewrite.
+
+**Vercel alternative:** import the repo with Root Directory `frontend`;
+`frontend/vercel.json` already supplies the build and headers. Set
+`VITE_API_URL` the same way and use the Vercel production origin in
+`FRONTEND_URL`.
 
 Notes:
 
-- Render free instances sleep after ~15 min idle; the first request
-  wakes them (30–50 s). Socket.IO reconnects on its own.
-- Vercel preview URLs are not allowlisted — only the production origin.
+- Render free instances sleep after ~15 min idle; the first request wakes
+  them (30–50 s). Socket.IO reconnects on its own.
+- Cloudflare Pages preview and Vercel preview URLs are not allowlisted —
+  only the production origin can call the API.
+- If you use a custom API domain, update the `connect-src` in
+  `frontend/public/_headers` (it currently allows `*.onrender.com`).
 - Single-origin alternative: `cd frontend && npm run build`, deploy only
   Render, and the backend serves `frontend/dist` (no CORS, no
   `VITE_API_URL`).
