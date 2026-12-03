@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { Fingerprint } from 'lucide-react';
+import { Fingerprint, Pencil } from 'lucide-react';
 import Avatar from './Avatar.jsx';
 import Icon from './Icon.jsx';
+import NicknameDialog from './NicknameDialog.jsx';
 import { Button } from './ui/button.jsx';
 import { Textarea } from './ui/textarea.jsx';
+import { useAliases } from '../context/AliasContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useChat } from '../context/ChatContext.jsx';
 import { MAX_MESSAGE_CHARS, buildAad, openMessage } from '../lib/crypto.js';
@@ -168,6 +170,7 @@ function MessageRow({ message, privateKey, group, follows, index }) {
 
 export default function ChatWindow() {
   const { ownKeys } = useAuth();
+  const { resolve, setAlias, clearAlias } = useAliases();
   const {
     peer,
     messages,
@@ -183,6 +186,7 @@ export default function ChatWindow() {
   } = useChat();
 
   const [text, setText] = useState('');
+  const [nicknameOpen, setNicknameOpen] = useState(false);
   const listRef = useRef(null);
   const typingTimer = useRef(null);
 
@@ -233,6 +237,8 @@ export default function ChatWindow() {
 
   const count = text.length;
   const runs = groupRuns(messages);
+  const displayName = resolve(peer.id, peer.username);
+  const hasAlias = displayName !== peer.username;
 
   return (
     <section
@@ -250,18 +256,31 @@ export default function ChatWindow() {
         </button>
         <Avatar name={peer.username} src={peer.avatar} size={28} />
         <div className="chat-title min-w-0 flex-1">
-          <h2 className="truncate text-[17px] leading-[1.25] tracking-[-0.01em] text-ink">{peer.username}</h2>
+          <h2 className="truncate text-[17px] leading-[1.25] tracking-[-0.01em] text-ink">{displayName}</h2>
           <p className="chat-subtitle truncate text-[11.5px] leading-[1.3] text-ink-muted">
             {isPeerTyping ? (
-              <span className="typing-hint font-semibold text-accent-text">typing…</span>
+              <span className="typing-hint font-semibold text-accent-text">{displayName} is typing…</span>
             ) : (
               <>
-                <span className="hidden sm:inline">direct message · </span>
+                {hasAlias ? (
+                  <span className="chat-peer">{peer.username} · </span>
+                ) : (
+                  <span className="hidden sm:inline">direct message · </span>
+                )}
                 decrypted in this browser
               </>
             )}
           </p>
         </div>
+        <button
+          type="button"
+          className="nickname-btn icon-btn inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink"
+          aria-label={hasAlias ? 'Edit nickname' : 'Set nickname'}
+          title={hasAlias ? 'Edit nickname' : 'Set nickname'}
+          onClick={() => setNicknameOpen(true)}
+        >
+          <Pencil size={15} strokeWidth={1.75} aria-hidden="true" />
+        </button>
         <span className="chip chip-e2ee inline-flex shrink-0 items-center gap-1.5 rounded-full bg-accent-soft px-2.5 py-1 text-[10.5px] font-semibold tracking-[0.02em] text-accent-text">
           <Icon name="lock" size={11} strokeWidth={2} />
           E2EE Active
@@ -357,6 +376,15 @@ export default function ChatWindow() {
         <p className="inline-error composer-error bg-danger-soft px-5 py-2 text-[13px] text-danger" role="alert">
           {sendError}
         </p>
+      ) : null}
+      {nicknameOpen ? (
+        <NicknameDialog
+          peer={peer}
+          alias={hasAlias ? displayName : ''}
+          onSet={(value) => setAlias(peer.id, value)}
+          onClear={() => clearAlias(peer.id)}
+          onClose={() => setNicknameOpen(false)}
+        />
       ) : null}
     </section>
   );

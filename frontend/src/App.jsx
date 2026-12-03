@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { AliasProvider } from './context/AliasContext.jsx';
 import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import { ChatProvider } from './context/ChatContext.jsx';
 import ChatLayout from './pages/ChatLayout.jsx';
@@ -23,19 +24,21 @@ function Gate({ initialInvite }) {
 
   if (user) {
     return (
-      <ChatProvider>
-        {inviteToken ? (
-          <InviteScreen
-            token={inviteToken}
-            onDone={() => {
-              forgetInvite();
-              setInviteToken(null);
-            }}
-          />
-        ) : (
-          <ChatLayout />
-        )}
-      </ChatProvider>
+      <AliasProvider>
+        <ChatProvider>
+          {inviteToken ? (
+            <InviteScreen
+              token={inviteToken}
+              onDone={() => {
+                forgetInvite();
+                setInviteToken(null);
+              }}
+            />
+          ) : (
+            <ChatLayout />
+          )}
+        </ChatProvider>
+      </AliasProvider>
     );
   }
 
