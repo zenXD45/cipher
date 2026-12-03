@@ -584,6 +584,177 @@ step = "settings modal"
   );
   check('avatar persisted to profile row', true);
 
+step = 'alias: set nickname'
+  // ---- Local contact nicknames (never leave the browser) ----
+  const BOB_ALIAS = `alias-${suffix}`;
+  const aliasRequests = [];
+  const aliasListener = (req) => aliasRequests.push({ url: req.url(), body: req.postData() || '' });
+  page.on('request', aliasListener);
+
+  async function aliasOpenNicknameDialog() {
+    await page.click('.nickname-btn');
+    await waitFor(
+      page,
+      () => page.$('[role="dialog"] input[name="nickname"]'),
+      5000,
+      'nickname dialog'
+    );
+  }
+
+  async function aliasNames() {
+    return page.evaluate(() => ({
+      header: document.querySelector('.chat-window .chat-header h2')?.textContent || '',
+      rows: [...document.querySelectorAll('.conv-row .conv-name')].map((e) => e.textContent.trim())
+    }));
+  }
+
+  await aliasOpenNicknameDialog();
+  check(
+    'nickname input is labelled',
+    (await page.$eval('input[name="nickname"]', (e) => e.getAttribute('aria-label'))) === 'Nickname'
+  );
+  await typeSafely(page, 'input[name="nickname"]', `  ${BOB_ALIAS}  `);
+  await clickButton(page, 'Set nickname');
+  check(
+    'nickname dialog closes after save',
+    await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'nickname dialog closed')
+  );
+
+  const aliased = await waitFor(
+    page,
+    async () => {
+      const names = await aliasNames();
+      return names.header === BOB_ALIAS && names.rows.includes(BOB_ALIAS) ? names : null;
+    },
+    5000,
+    'nickname in sidebar and header'
+  );
+  check('nickname appears in the sidebar', aliased.rows.includes(BOB_ALIAS), JSON.stringify(aliased));
+  check('nickname appears in the chat header', aliased.header === BOB_ALIAS, aliased.header);
+  check('nickname is trimmed', !aliased.header.startsWith(' '), JSON.stringify(aliased.header));
+  check(
+    'username stays visible in the sidebar row',
+    (await page.$eval('.conv-row .conv-preview', (e) => e.textContent)).includes(BOB)
+  );
+  check(
+    'username stays visible in the chat header',
+    (await page.$eval('.chat-window .chat-header', (e) => e.textContent)).includes(BOB)
+  );
+
+  const aliasStore = await page.evaluate(async (expected) => {
+    const token = localStorage.getItem('cipher:token');
+    const me = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } }).then(
+      (res) => res.json()
+    );
+    const key = `cipher:aliases:${me.user.id}`;
+    const stored = JSON.parse(localStorage.getItem(key) || '{}');
+    return {
+      key,
+      values: Object.values(stored),
+      otherSlots: Object.keys(localStorage).filter(
+        (k) => k.startsWith('cipher:aliases:') && k !== key
+      )
+    };
+  }, BOB_ALIAS);
+  check('nickname is stored under the account key', aliasStore.values.includes(BOB_ALIAS), JSON.stringify(aliasStore));
+  check('no nickname slot exists for another account', aliasStore.otherSlots.length === 0, JSON.stringify(aliasStore.otherSlots));
+
+step = 'alias: filter'
+  await typeSafely(page, 'input[name="filter-conversations"]', BOB_ALIAS);
+  check(
+    'sidebar filter matches the nickname',
+    Boolean(await waitFor(page, () => rowByName(page, BOB_ALIAS), 4000, 'nickname filter row'))
+  );
+  check('nickname filter leaves one row', (await page.$$('.conv-row')).length === 1);
+  await page.click('button[aria-label="Clear filter"]');
+  await waitFor(page, () => rowByName(page, BOB_ALIAS), 4000, 'row returns after filter');
+
+step = 'alias: network'
+  await typeSafely(page, 'textarea[name="message"]', `alias probe ${suffix}`);
+  await page.click('.send-btn');
+  await waitFor(
+    page,
+    () => page.evaluate(() => [...document.querySelectorAll('.message-bubble .bubble-text')].some((e) => e.textContent.includes('alias probe'))),
+    10000,
+    'alias probe message'
+  );
+  await pwd(800);
+  check(
+    'nickname never reaches request urls or bodies',
+    !aliasRequests.some((r) => r.url.includes(BOB_ALIAS) || r.body.includes(BOB_ALIAS)),
+    JSON.stringify(aliasRequests.filter((r) => r.url.includes(BOB_ALIAS) || r.body.includes(BOB_ALIAS)).slice(0, 2))
+  );
+
+step = 'alias: typing'
+  await typeSafely(pageB, 'textarea[name="message"]', 'x');
+  const aliasTyping = await waitFor(
+    page,
+    () => page.$eval('.typing-hint', (e) => e.textContent).catch(() => null),
+    5000,
+    'nickname typing hint'
+  );
+  check('typing indicator shows the nickname', aliasTyping.includes(BOB_ALIAS), aliasTyping);
+  await pageB.click('textarea[name="message"]', { clickCount: 3 });
+  await pageB.keyboard.press('Backspace');
+  await pwd(1800);
+
+step = 'alias: persistence'
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await settle(page);
+  await waitFor(page, () => page.$('.sidebar .wordmark'), 12000, 'nickname reload shell');
+  const aliasRowAfterReload = await waitFor(page, () => rowByName(page, BOB_ALIAS), 10000, 'nickname row after reload');
+  check('nickname persists across reload', Boolean(aliasRowAfterReload));
+  await aliasRowAfterReload.click();
+  const aliasHeaderAfterReload = await waitFor(
+    page,
+    async () => {
+      const el = await page.$('.chat-window .chat-header h2');
+      return el ? el.evaluate((e) => e.textContent) : null;
+    },
+    8000,
+    'nickname header after reload'
+  );
+  check('chat header uses the nickname after reload', aliasHeaderAfterReload === BOB_ALIAS, aliasHeaderAfterReload);
+  check(
+    'nickname still absent from the network after reopening',
+    !aliasRequests.some((r) => r.url.includes(BOB_ALIAS) || r.body.includes(BOB_ALIAS))
+  );
+
+step = 'alias: clear'
+  await aliasOpenNicknameDialog();
+  check(
+    'nickname dialog is prefilled with the saved value',
+    (await page.$eval('input[name="nickname"]', (e) => e.value)) === BOB_ALIAS
+  );
+  await clickButton(page, 'Clear nickname');
+  check(
+    'nickname dialog closes after clear',
+    await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'nickname dialog cleared')
+  );
+  const unaliased = await waitFor(
+    page,
+    async () => {
+      const names = await aliasNames();
+      return names.header === BOB && names.rows.includes(BOB) ? names : null;
+    },
+    5000,
+    'username restored'
+  );
+  check('clearing restores the username in the sidebar', unaliased.rows.includes(BOB), JSON.stringify(unaliased));
+  check('clearing restores the username in the chat header', unaliased.header === BOB, unaliased.header);
+  const clearedStore = await page.evaluate(
+    (key) => localStorage.getItem(key),
+    aliasStore.key
+  );
+  check('clearing removes the stored nickname', clearedStore === null, String(clearedStore));
+  await typeSafely(page, 'input[name="filter-conversations"]', BOB_ALIAS);
+  check(
+    'cleared nickname no longer matches the filter',
+    await waitFor(page, () => page.$('.list-empty'), 4000, 'empty state after clear')
+  );
+  await page.click('button[aria-label="Clear filter"]');
+  page.off('request', aliasListener);
+
 step = "fresh device"
   // ---- Different-device honesty: bob in fresh incognito (no IndexedDB) ----
   const ctxC = await browser.createBrowserContext();
