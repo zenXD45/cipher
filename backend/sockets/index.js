@@ -5,7 +5,6 @@ import { canAccessPeer } from '../utils/access.js';
 
 const TYPING_WINDOW_MS = 1000;
 const TYPING_MAX = 15;
-const ACCESS_CACHE_MS = 30_000;
 
 export default function initSockets(io) {
   io.use(async (socket, next) => {
@@ -32,26 +31,19 @@ export default function initSockets(io) {
       if (!to || !state || !mongoose.isValidObjectId(to)) return;
 
       const now = Date.now();
-      const peerKey = String(to);
-      const cache = (socket.data.accessCache ||= new Map());
-      const cached = cache.get(peerKey);
-      let allowed;
-      if (cached && now - cached.at < ACCESS_CACHE_MS) {
-        allowed = cached.allowed;
-      } else {
-        try {
-          allowed = (await canAccessPeer(socket.userId, to)) === 'ok';
-        } catch {
-          return;
-        }
-        cache.set(peerKey, { allowed, at: now });
-      }
-      if (!allowed) return;
-
       const times = (socket.data.typingTimes ||= []);
       while (times.length && now - times[0] >= TYPING_WINDOW_MS) times.shift();
       if (times.length >= TYPING_MAX) return;
       times.push(now);
+
+      let allowed;
+      try {
+        allowed = (await canAccessPeer(socket.userId, to)) === 'ok';
+      } catch {
+        return;
+      }
+      if (!allowed) return;
+
       socket.to(`user:${to}`).emit('typing', { from: socket.userId, state: Boolean(state) });
     });
   });

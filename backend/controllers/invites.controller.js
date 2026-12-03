@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { Invite } from '../models/Invite.js';
 import { Connection } from '../models/Connection.js';
 import { User } from '../models/User.js';
-import { canAccessPeer, connectionPair } from '../utils/access.js';
+import { canAccessPeer, connectionPair, isBlocked } from '../utils/access.js';
 import { generateToken, hashToken, isValidToken } from '../utils/invite.js';
 
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -22,7 +22,11 @@ function inviteStatus(invite, now) {
 async function upsertConnection(me, peerId, now) {
   const pair = connectionPair(me, peerId);
   try {
-    await Connection.updateOne(pair, { $setOnInsert: { createdAt: now } }, { upsert: true });
+    await Connection.updateOne(
+      pair,
+      { $setOnInsert: { createdAt: now }, $set: { removedAt: null } },
+      { upsert: true }
+    );
   } catch (err) {
     if (err?.code !== 11000) throw err;
   }
@@ -70,6 +74,7 @@ export async function previewInvite(req, res) {
   if (req.userId) {
     payload.id = String(inviter._id);
     if (String(inviter._id) === req.userId) state = 'self';
+    else if (await isBlocked(req.userId, inviter._id)) return invalid(res);
     else if ((await canAccessPeer(req.userId, inviter._id)) === 'ok') state = 'connected';
   }
 
@@ -111,6 +116,7 @@ export async function acceptInvite(req, res) {
 
   const inviter = await User.findById(creatorId).select('username avatar activeKey').lean();
   if (!inviter) return invalid(res);
+  if (await isBlocked(me, creatorId)) return invalid(res);
 
   await upsertConnection(me, inviter._id, now);
 

@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { Message } from '../models/Message.js';
 import { User } from '../models/User.js';
 import { Connection } from '../models/Connection.js';
-import { canAccessPeer } from '../utils/access.js';
+import { canAccessPeer, hiddenPeerIds } from '../utils/access.js';
 
 const THREAD_PAGE = 30;
 const THREAD_MAX = 100;
@@ -103,8 +103,11 @@ export async function listConversations(req, res) {
     rows.sort((x, y) => new Date(y.lastAt) - new Date(x.lastAt));
   }
 
+  const hidden = await hiddenPeerIds(req.userId);
+  const visible = rows.filter((row) => !hidden.has(String(row.peerId)));
+
   res.json({
-    conversations: rows.map((r) => ({
+    conversations: visible.map((r) => ({
       peerId: String(r.peerId),
       peerName: r.peerName,
       peerAvatar: r.peerAvatar,

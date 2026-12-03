@@ -122,7 +122,11 @@ export function createApp(overrides = {}) {
   api.post('/auth/logout', requireAuth, auth.logout);
   api.put('/auth/password', requireAuth, auth.changePassword);
 
+  api.get('/users/blocked', requireAuth, users.listBlocked);
   api.get('/users/:id', requireAuth, users.getUser);
+  api.post('/users/:id/block', requireAuth, users.blockUser);
+  api.delete('/users/:id/block', requireAuth, users.unblockUser);
+  api.post('/users/:id/remove', requireAuth, users.removeConnection);
   api.patch('/account', requireAuth, users.updateAccount);
   api.delete('/account', requireAuth, users.deleteAccount);
 

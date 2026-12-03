@@ -116,6 +116,20 @@ async function rowByName(page, name) {
   return null;
 }
 
+// Earlier security steps sign in as Bob in another context and then sign out,
+// which rotates his token and logs this page out. Restore the session before
+// checking block state from the blocked side.
+async function blockEnsureBobLoggedIn(pageB) {
+  if (await pageB.$('.sidebar .wordmark')) return;
+  await pageB.goto(BASE, { waitUntil: 'domcontentloaded' });
+  await settle(pageB);
+  await waitFor(pageB, () => pageB.$('input[name="username"]'), 8000, 'bob login form');
+  await typeSafely(pageB, 'input[name="username"]', BOB);
+  await typeSafely(pageB, 'input[name="password"]', PASSWORD);
+  await pageB.click('button[type="submit"]');
+  await waitFor(pageB, () => pageB.$('.sidebar .wordmark'), 15000, 'bob sidebar after relogin');
+}
+
 async function createInvite(page) {
   await page.click('.invite-entry');
   await waitFor(page, () => page.$('[role="dialog"]'), 5000, 'invite dialog');
@@ -927,6 +941,68 @@ step = 'audit: semantics'
   );
   await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'no-preference' }]);
   await page.setViewport({ width: 1280, height: 900 });
+
+  step = 'block: both sides hidden';
+  await blockEnsureBobLoggedIn(pageB);
+  const blockRow = await waitFor(page, () => rowByName(page, BOB), 6000, 'block target row');
+  await blockRow.click();
+  await waitFor(page, () => page.$('.chat-window .chat-header h2'), 6000, 'block target thread');
+  page.once('dialog', (dialog) => dialog.accept().catch(() => {}));
+  await page.click('button[aria-label="Block user"]');
+  check(
+    'block closes the thread for the blocker',
+    await waitFor(page, async () => !(await page.$('.chat-window .chat-header')), 6000, 'block thread closed')
+  );
+  check(
+    'block removes the conversation from the blocker list',
+    await waitFor(page, async () => !(await rowByName(page, BOB)), 8000, 'alice blocked row gone')
+  );
+
+  await pageB.reload({ waitUntil: 'domcontentloaded' });
+  await settle(pageB);
+  await waitFor(pageB, () => pageB.$('.sidebar .wordmark'), 12000, 'bob reload after block');
+  check(
+    'block removes the conversation from the blocked list',
+    await waitFor(pageB, async () => !(await rowByName(pageB, ALICE)), 8000, 'bob blocked row gone')
+  );
+  const blockedThreadStatus = await pageB.evaluate(async (peerId) => {
+    const token = localStorage.getItem('cipher:token');
+    const res = await fetch(`/api/messages/${peerId}`, { headers: { Authorization: `Bearer ${token}` } });
+    return res.status;
+  }, aliceId);
+  check('blocked peer cannot open the thread', blockedThreadStatus === 403, `status=${blockedThreadStatus}`);
+
+  step = 'block: unblock';
+  await page.click('button[aria-label="Settings"]');
+  await waitFor(page, () => page.$('[role="dialog"]'), 6000, 'settings after block');
+  const blockedPerson = await waitFor(page, () => page.$('.blocked-person'), 8000, 'blocked people row');
+  check(
+    'settings lists the blocked person',
+    (await blockedPerson.$eval('span', (el) => el.textContent.trim())) === BOB
+  );
+  await page.click(`button[aria-label="Unblock ${BOB}"]`);
+  check(
+    'unblock empties the blocked list',
+    await waitFor(page, async () => !(await page.$('.blocked-person')), 8000, 'blocked list empty')
+  );
+  await clickButton(page, 'Close');
+  await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'settings closed');
+  const restoredRow = await waitFor(page, () => rowByName(page, BOB), 8000, 'restored row');
+  check('unblock restores the conversation for the blocker', Boolean(restoredRow));
+  await restoredRow.click();
+  await waitFor(page, () => page.$('.message-bubble'), 8000, 'history after unblock');
+  check(
+    'unblock restores decrypted history',
+    await page.$eval('.message-bubble .bubble-text', (el) => el.textContent.includes('falcon dives'))
+  );
+
+  await pageB.reload({ waitUntil: 'domcontentloaded' });
+  await settle(pageB);
+  await waitFor(pageB, () => pageB.$('.sidebar .wordmark'), 12000, 'bob reload after unblock');
+  check(
+    'unblock restores the conversation for the blocked person',
+    Boolean(await waitFor(pageB, () => rowByName(pageB, ALICE), 10000, 'bob restored row'))
+  );
 
   step = 'audit: signup labels';
   const ctxD = await browser.createBrowserContext();

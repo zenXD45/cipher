@@ -11,6 +11,7 @@ import {
 import { Button } from './ui/button.jsx';
 import { Input } from './ui/input.jsx';
 import { useAuth, useOwnFingerprint } from '../context/AuthContext.jsx';
+import { useChat } from '../context/ChatContext.jsx';
 import { api, setToken } from '../lib/api.js';
 import * as keyStore from '../lib/keyStore.js';
 import { generateKeyPair } from '../lib/crypto.js';
@@ -34,6 +35,7 @@ const inputClass = 'h-11 rounded-[9px] border-line-control bg-bg text-ink dark:b
 
 export default function ProfileModal({ onClose }) {
   const { user, updateSelf, logout } = useAuth();
+  const { refreshConversations } = useChat();
   const ownFingerprint = useOwnFingerprint();
   const onCloseRef = useRef(onClose);
   useEffect(() => {
@@ -52,11 +54,48 @@ export default function ProfileModal({ onClose }) {
   const [passwordBusy, setPasswordBusy] = useState(false);
   const [deletePassword, setDeletePassword] = useState('');
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [blocked, setBlocked] = useState([]);
+  const [blockedLoading, setBlockedLoading] = useState(true);
+  const [blockedError, setBlockedError] = useState('');
+  const [unblockingId, setUnblockingId] = useState(null);
 
   useEffect(() => {
     setUsername(user?.username || '');
     setAvatar(user?.avatar || '');
   }, [user]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .blockedUsers()
+      .then((data) => {
+        if (active) setBlocked(data.blocked || []);
+      })
+      .catch((err) => {
+        if (active) setBlockedError(err.message);
+      })
+      .finally(() => {
+        if (active) setBlockedLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function unblockPerson(id) {
+    if (unblockingId) return;
+    setUnblockingId(id);
+    setBlockedError('');
+    try {
+      await api.unblockUser(id);
+      setBlocked((prev) => prev.filter((person) => person.id !== id));
+      await refreshConversations();
+    } catch (err) {
+      setBlockedError(err.message);
+    } finally {
+      setUnblockingId(null);
+    }
+  }
 
   const save = useCallback(
     async (event) => {
@@ -291,6 +330,50 @@ export default function ProfileModal({ onClose }) {
                   </Button>
                 </div>
               </form>
+            </Group>
+
+            <Group title="Blocked people">
+              <div className="blocked-people">
+                {blockedLoading ? (
+                  <p role="status" className="text-[12.5px] text-ink-faint">
+                    Loading blocked people…
+                  </p>
+                ) : blocked.length ? (
+                  <ul className="divide-y divide-line-soft rounded-[9px] border border-line bg-bg">
+                    {blocked.map((person) => (
+                      <li
+                        key={person.id}
+                        className="blocked-person flex items-center justify-between gap-3 px-3 py-2"
+                      >
+                        <span className="min-w-0 truncate text-[13px] text-ink">{person.username}</span>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={unblockingId === person.id}
+                          aria-label={`Unblock ${person.username}`}
+                          onClick={() => unblockPerson(person.id)}
+                          className="unblock-person h-7 shrink-0 px-2 text-accent-text hover:bg-accent-soft hover:text-accent-text"
+                        >
+                          {unblockingId === person.id ? 'Unblocking…' : 'Unblock'}
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-[12.5px] leading-relaxed text-ink-faint">
+                    You haven&apos;t blocked anyone.
+                  </p>
+                )}
+                {blockedError ? (
+                  <p className="mt-2 text-[12.5px] text-danger" role="alert">
+                    {blockedError}
+                  </p>
+                ) : null}
+                <p className="mt-2 text-[12px] leading-relaxed text-ink-faint">
+                  Unblocking restores the conversation and its history.
+                </p>
+              </div>
             </Group>
 
             <Group title="Danger zone">

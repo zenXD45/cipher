@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 const connectionSchema = new mongoose.Schema({
   a: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   b: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  removedAt: { type: Date, default: null },
   createdAt: { type: Date, default: Date.now }
 });
 
