@@ -53,6 +53,7 @@ export const api = {
   logout: () => request('/api/auth/logout', { method: 'POST' }),
   changePassword: (body) => request('/api/auth/password', { method: 'PUT', body }),
   me: () => request('/api/auth/me'),
+  updateSettings: (body) => request('/api/auth/settings', { method: 'PUT', body }),
   storeKey: (spki) => request('/api/auth/keys', { method: 'PUT', body: { spki } }),
   searchUsers: (q) => request(`/api/users${q ? `?q=${encodeURIComponent(q)}` : ''}`),
   getUser: (id) => request(`/api/users/${id}`),

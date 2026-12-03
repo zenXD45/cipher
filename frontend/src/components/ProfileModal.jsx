@@ -52,11 +52,41 @@ export default function ProfileModal({ onClose }) {
   const [passwordBusy, setPasswordBusy] = useState(false);
   const [deletePassword, setDeletePassword] = useState('');
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [privacy, setPrivacy] = useState({ readReceipts: true, typingIndicators: true });
+  const [savingPrivacy, setSavingPrivacy] = useState('');
+  const [privacyStatus, setPrivacyStatus] = useState('');
 
   useEffect(() => {
     setUsername(user?.username || '');
     setAvatar(user?.avatar || '');
+    setPrivacy({
+      readReceipts: user?.settings?.readReceipts !== false,
+      typingIndicators: user?.settings?.typingIndicators !== false
+    });
   }, [user]);
+
+  const savePrivacy = useCallback(
+    async (key, value) => {
+      if (savingPrivacy) return;
+      const previous = privacy;
+      setPrivacy({ ...privacy, [key]: value });
+      setSavingPrivacy(key);
+      setPrivacyStatus('');
+      setError('');
+      setNotice('');
+      try {
+        const data = await api.updateSettings({ [key]: value });
+        updateSelf({ settings: data.settings });
+        setPrivacyStatus('Saved.');
+      } catch (err) {
+        setPrivacy(previous);
+        setError(err.message);
+      } finally {
+        setSavingPrivacy('');
+      }
+    },
+    [privacy, savingPrivacy, updateSelf]
+  );
 
   const save = useCallback(
     async (event) => {
@@ -217,6 +247,47 @@ export default function ProfileModal({ onClose }) {
                   />
                 </label>
               </form>
+            </Group>
+
+            <Group title="Privacy">
+              <div className="space-y-3">
+                <label className="settings-row flex cursor-pointer items-start gap-3">
+                  <input
+                    type="checkbox"
+                    name="readReceipts"
+                    className="settings-toggle mt-0.5 size-4 shrink-0 accent-brand"
+                    checked={privacy.readReceipts}
+                    disabled={Boolean(savingPrivacy)}
+                    onChange={(e) => savePrivacy('readReceipts', e.target.checked)}
+                  />
+                  <span className="min-w-0">
+                    <strong className="block text-[13px] font-semibold text-ink">Read receipts</strong>
+                    <span className="block text-[12.5px] leading-relaxed text-ink-faint">
+                      Let people you message see when you have read their messages. Turning this off
+                      also hides receipts for messages you already read.
+                    </span>
+                  </span>
+                </label>
+                <label className="settings-row flex cursor-pointer items-start gap-3">
+                  <input
+                    type="checkbox"
+                    name="typingIndicators"
+                    className="settings-toggle mt-0.5 size-4 shrink-0 accent-brand"
+                    checked={privacy.typingIndicators}
+                    disabled={Boolean(savingPrivacy)}
+                    onChange={(e) => savePrivacy('typingIndicators', e.target.checked)}
+                  />
+                  <span className="min-w-0">
+                    <strong className="block text-[13px] font-semibold text-ink">Typing indicators</strong>
+                    <span className="block text-[12.5px] leading-relaxed text-ink-faint">
+                      Let people you message see when you are typing.
+                    </span>
+                  </span>
+                </label>
+                <p className="settings-status text-[12px] text-ink-muted" aria-live="polite">
+                  {savingPrivacy ? 'Saving…' : privacyStatus}
+                </p>
+              </div>
             </Group>
 
             <Group title="Encryption key">
