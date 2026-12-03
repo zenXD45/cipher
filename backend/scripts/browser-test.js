@@ -524,6 +524,39 @@ step = "read receipt"
   );
   check('read receipt flips to read live', flipped);
 
+step = "profile update"
+  // ---- Live profile propagation to the open peer ----
+  const liveAvatar = 'https://example.org/live-avatar.png';
+  await page.evaluate(async (avatar) => {
+    const token = localStorage.getItem('cipher:token');
+    const res = await fetch('/api/account', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ avatar })
+    });
+    if (!res.ok) throw new Error(`avatar patch ${res.status}`);
+  }, liveAvatar);
+  const headerAvatar = await waitFor(
+    pageB,
+    () => pageB
+      .$eval('.chat-window .chat-header img', (el) => el.getAttribute('src'))
+      .then((src) => src === liveAvatar)
+      .catch(() => false),
+    6000,
+    'peer header avatar'
+  );
+  check('profile avatar reaches the open peer header live', headerAvatar);
+  const rowAvatar = await waitFor(
+    pageB,
+    () => pageB
+      .$eval('.conv-row img', (el) => el.getAttribute('src'))
+      .then((src) => src === liveAvatar)
+      .catch(() => false),
+    6000,
+    'peer sidebar avatar'
+  );
+  check('profile avatar reaches the peer sidebar live', rowAvatar);
+
 step = "reload"
   // ---- Persistence across reload ----
   await page.reload({ waitUntil: 'domcontentloaded' });

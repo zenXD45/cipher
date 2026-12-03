@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { Server } from 'socket.io';
 import { io as ioc } from 'socket.io-client';
+import request from 'supertest';
 import {
   connectTestDb,
   closeTestDb,
@@ -235,5 +236,50 @@ describe('sockets', () => {
     client.close();
     await new Promise((r) => io.close(r));
     await new Promise((r) => server.close(r));
+  });
+
+  test('profile changes reach connected peers but not strangers', async () => {
+    const app = makeApp();
+    const server = http.createServer(app);
+    const io = new Server(server, { cors: { origin: '*' } });
+    app.set('io', io);
+    initSockets(io);
+    const port = await listen(server);
+
+    const alice = await signup(app, 'prof-a');
+    const bob = await signup(app, 'prof-b');
+    const carol = await signup(app, 'prof-c');
+    await connectPair(app, alice, bob);
+
+    const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
+    const clientC = ioc(`http://127.0.0.1:${port}`, { auth: { token: carol.token } });
+    await Promise.all([
+      new Promise((r) => clientB.on('connect', r)),
+      new Promise((r) => clientC.on('connect', r))
+    ]);
+
+    const heard = new Promise((resolve) => clientB.on('profile:update', resolve));
+    const strangerHeard = [];
+    clientC.on('profile:update', (event) => strangerHeard.push(event));
+
+    const avatar = 'https://example.org/profile-update.png';
+    const res = await request(app)
+      .patch('/api/account')
+      .set('Authorization', `Bearer ${alice.token}`)
+      .send({ avatar });
+
+    try {
+      assert.equal(res.status, 200);
+      const event = await Promise.race([heard, new Promise((r) => setTimeout(() => r(null), 2000))]);
+      assert.ok(event, 'connected peer should receive profile:update');
+      assert.equal(event.id, alice.user.id);
+      assert.equal(event.avatar, avatar);
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(strangerHeard.length, 0, 'stranger must not receive profile updates');
+    } finally {
+      clientB.close();
+      clientC.close();
+      await closeServer(server, io);
+    }
   });
 });

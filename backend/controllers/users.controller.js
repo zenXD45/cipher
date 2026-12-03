@@ -20,6 +20,24 @@ function profileFor(user) {
   };
 }
 
+async function profilePeers(userId) {
+  const connections = await Connection.find({ $or: [{ a: userId }, { b: userId }] })
+    .select('a b')
+    .lean();
+  const peers = new Set(
+    connections.map((conn) => (String(conn.a) === String(userId) ? String(conn.b) : String(conn.a)))
+  );
+
+  const [sent, received] = await Promise.all([
+    Message.distinct('recipientId', { senderId: userId }),
+    Message.distinct('senderId', { recipientId: userId })
+  ]);
+  for (const id of [...sent, ...received]) peers.add(String(id));
+
+  peers.delete(String(userId));
+  return [...peers];
+}
+
 export async function getUser(req, res) {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'No such user' });
   const user = await User.findById(req.params.id).select('username avatar activeKey createdAt').lean();
@@ -48,6 +66,21 @@ export async function updateAccount(req, res) {
   if (req.body.avatar !== undefined) patch.avatar = sanitizeAvatar(req.body.avatar);
 
   const user = await User.findByIdAndUpdate(req.userId, { $set: patch }, { new: true }).lean();
+
+  const io = req.app.get('io');
+  if (io) {
+    const peers = await profilePeers(req.userId);
+    const payload = {
+      id: String(user._id),
+      username: user.username,
+      avatar: user.avatar || '',
+      publicKey: user.activeKey
+        ? { spki: user.activeKey.spki, fingerprint: user.activeKey.fingerprint }
+        : null
+    };
+    for (const peerId of peers) io.to(`user:${peerId}`).emit('profile:update', payload);
+  }
+
   res.json({ user: { id: String(user._id), username: user.username, avatar: user.avatar || '' } });
 }
 

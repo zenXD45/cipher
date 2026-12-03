@@ -154,6 +154,19 @@ export function ChatProvider({ children }) {
       setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, read: true } : m)));
       refreshConversations();
     });
+    socket.on('profile:update', (profile) => {
+      setPeer((current) => {
+        if (!current || current.id !== profile.id) return current;
+        return {
+          ...current,
+          username: profile.username,
+          avatar: profile.avatar,
+          publicKey: profile.publicKey?.spki || null,
+          fingerprint: profile.publicKey?.fingerprint || null
+        };
+      });
+      refreshConversations();
+    });
     socket.on('typing', ({ from }) => {
       setTypingPeerId(from);
       clearTimeout(typingTimer.current);
