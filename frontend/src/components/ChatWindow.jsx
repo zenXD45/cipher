@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Fingerprint, Pencil } from 'lucide-react';
+import { Ban, Fingerprint, Pencil, UserMinus } from 'lucide-react';
 import Avatar from './Avatar.jsx';
 import Icon from './Icon.jsx';
 import NicknameDialog from './NicknameDialog.jsx';
@@ -9,6 +9,7 @@ import { useAliases } from '../context/AliasContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useChat } from '../context/ChatContext.jsx';
 import SafetyNumberDialog from './SafetyNumberDialog.jsx';
+import { api } from '../lib/api.js';
 import { MAX_MESSAGE_CHARS, buildAad, openMessage } from '../lib/crypto.js';
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
@@ -186,12 +187,15 @@ export default function ChatWindow() {
     loadOlder,
     send,
     emitTyping,
-    markVerified
+    markVerified,
+    refreshConversations
   } = useChat();
 
   const [text, setText] = useState('');
   const [nicknameOpen, setNicknameOpen] = useState(false);
   const [verifyOpen, setVerifyOpen] = useState(false);
+  const [acting, setActing] = useState(false);
+  const [actionError, setActionError] = useState(null);
   const listRef = useRef(null);
   const typingTimer = useRef(null);
 
@@ -201,6 +205,27 @@ export default function ChatWindow() {
     const node = listRef.current;
     if (node) node.scrollTop = node.scrollHeight;
   }, [messages.length, peer?.id]);
+
+  async function actOnPeer(kind) {
+    if (!peer || acting) return;
+    const confirmText =
+      kind === 'block'
+        ? `Block ${peer.username}? They will not be able to message you, and this conversation will be hidden.`
+        : `Remove ${peer.username}? The conversation and its history will be hidden until a new invite is accepted.`;
+    if (!window.confirm(confirmText)) return;
+    setActing(true);
+    setActionError(null);
+    try {
+      if (kind === 'block') await api.blockUser(peer.id);
+      else await api.removeConnection(peer.id);
+      closePeer();
+      await refreshConversations();
+    } catch (err) {
+      setActionError(err.message);
+    } finally {
+      setActing(false);
+    }
+  }
 
   async function handleSend(event) {
     event.preventDefault();
@@ -300,9 +325,38 @@ export default function ChatWindow() {
         >
           {peerVerified ? 'Verified' : 'Verify'}
         </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label="Block user"
+          title="Block"
+          disabled={acting}
+          onClick={() => actOnPeer('block')}
+          className="h-8 w-8 shrink-0 text-ink-muted hover:bg-surface-2 hover:text-danger"
+        >
+          <Ban size={16} aria-hidden="true" />
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label="Remove connection"
+          title="Remove connection"
+          disabled={acting}
+          onClick={() => actOnPeer('remove')}
+          className="h-8 w-8 shrink-0 text-ink-muted hover:bg-surface-2 hover:text-danger"
+        >
+          <UserMinus size={16} aria-hidden="true" />
+        </Button>
       </header>
 
       <div className="chat-body relative flex min-h-0 flex-1 flex-col">
+        {actionError ? (
+          <p className="inline-error bg-danger-soft px-5 py-2 text-[13px] text-danger" role="alert">
+            {actionError}
+          </p>
+        ) : null}
         {loadError ? (
           <p className="inline-error bg-danger-soft px-5 py-2 text-[13px] text-danger" role="alert">
             {loadError}

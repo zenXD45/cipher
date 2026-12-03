@@ -4,7 +4,8 @@ import { User } from '../models/User.js';
 import { Message } from '../models/Message.js';
 import { Invite } from '../models/Invite.js';
 import { Connection } from '../models/Connection.js';
-import { canAccessPeer } from '../utils/access.js';
+import { Block } from '../models/Block.js';
+import { canAccessPeer, connectionPair, hiddenPeerIds } from '../utils/access.js';
 import { sanitizeAvatar, validateUsername } from './auth.controller.js';
 
 function profileFor(user) {
@@ -35,7 +36,20 @@ export async function profilePeers(userId) {
   for (const id of [...sent, ...received]) peers.add(String(id));
 
   peers.delete(String(userId));
-  return [...peers];
+  const hidden = await hiddenPeerIds(userId);
+  return [...peers].filter((id) => !hidden.has(id));
+}
+
+async function hasRelationship(me, peerId) {
+  if (await Connection.exists(connectionPair(me, peerId))) return true;
+  return Boolean(
+    await Message.exists({
+      $or: [
+        { senderId: me, recipientId: peerId },
+        { senderId: peerId, recipientId: me }
+      ]
+    })
+  );
 }
 
 export async function getUser(req, res) {
@@ -49,6 +63,81 @@ export async function getUser(req, res) {
   }
 
   res.json({ user: profileFor(user) });
+}
+
+export async function listBlocked(req, res) {
+  const blocks = await Block.find({ blockerId: req.userId })
+    .sort({ createdAt: -1 })
+    .select('blockedId')
+    .lean();
+  const users = await User.find({ _id: { $in: blocks.map((block) => block.blockedId) } })
+    .select('username')
+    .lean();
+  const names = new Map(users.map((user) => [String(user._id), user.username]));
+
+  res.json({
+    blocked: blocks
+      .map((block) => ({ id: String(block.blockedId), username: names.get(String(block.blockedId)) }))
+      .filter((person) => person.username)
+  });
+}
+
+export async function blockUser(req, res) {
+  const peerId = req.params.id;
+  if (!mongoose.isValidObjectId(peerId)) return res.status(404).json({ error: 'No such user' });
+  if (String(peerId) === String(req.userId)) {
+    return res.status(400).json({ error: 'You cannot block yourself' });
+  }
+  if (!(await User.exists({ _id: peerId }))) return res.status(404).json({ error: 'No such user' });
+  if (!(await hasRelationship(req.userId, peerId))) {
+    return res.status(403).json({ error: 'You are not connected to this user' });
+  }
+
+  try {
+    await Block.updateOne(
+      { blockerId: req.userId, blockedId: peerId },
+      { $setOnInsert: { createdAt: new Date() } },
+      { upsert: true }
+    );
+  } catch (err) {
+    if (err?.code !== 11000) throw err;
+  }
+
+  // An invite either side already holds must not reconnect a blocked pair.
+  await Invite.updateMany(
+    { creatorId: { $in: [req.userId, peerId] }, usedAt: null, revokedAt: null },
+    { $set: { revokedAt: new Date() } }
+  );
+
+  res.json({ ok: true });
+}
+
+export async function unblockUser(req, res) {
+  const peerId = req.params.id;
+  if (!mongoose.isValidObjectId(peerId)) return res.status(404).json({ error: 'No such user' });
+  if (String(peerId) === String(req.userId)) {
+    return res.status(400).json({ error: 'You cannot unblock yourself' });
+  }
+
+  // Only the blocker can lift their own block; deleting someone else's row is a no-op.
+  await Block.deleteOne({ blockerId: req.userId, blockedId: peerId });
+  res.json({ ok: true });
+}
+
+export async function removeConnection(req, res) {
+  const peerId = req.params.id;
+  if (!mongoose.isValidObjectId(peerId)) return res.status(404).json({ error: 'No such user' });
+  if (String(peerId) === String(req.userId)) {
+    return res.status(400).json({ error: 'You cannot remove yourself' });
+  }
+
+  const pair = connectionPair(req.userId, peerId);
+  if (!(await Connection.exists(pair))) {
+    return res.status(404).json({ error: 'You are not connected to this user' });
+  }
+
+  await Connection.updateOne(pair, { $set: { removedAt: new Date() } });
+  res.json({ ok: true });
 }
 
 export async function updateAccount(req, res) {
@@ -96,6 +185,7 @@ export async function deleteAccount(req, res) {
 
   await Invite.deleteMany({ $or: [{ creatorId: req.userId }, { usedBy: req.userId }] });
   await Connection.deleteMany({ $or: [{ a: req.userId }, { b: req.userId }] });
+  await Block.deleteMany({ $or: [{ blockerId: req.userId }, { blockedId: req.userId }] });
   await Message.deleteMany({ $or: [{ senderId: req.userId }, { recipientId: req.userId }] });
   await User.deleteOne({ _id: req.userId });
   res.json({ ok: true });

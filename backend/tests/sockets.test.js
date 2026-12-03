@@ -160,21 +160,39 @@ describe('sockets', () => {
 
     const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
     const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
-    await Promise.all([
-      new Promise((r) => clientA.on('connect', r)),
-      new Promise((r) => clientB.on('connect', r))
-    ]);
+    try {
+      await Promise.all([
+        new Promise((r) => clientA.on('connect', r)),
+        new Promise((r) => clientB.on('connect', r))
+      ]);
 
-    const heard = [];
-    clientB.on('typing', (e) => heard.push(e));
-    for (let i = 0; i < 200; i += 1) clientA.emit('typing', { to: bob.user.id, state: true });
-    await new Promise((r) => setTimeout(r, 500));
-    assert.ok(heard.length > 0, 'first events should still relay');
-    assert.ok(heard.length <= 15, `expected at most 15 relays, got ${heard.length}`);
+      // Each event does an access + settings lookup, so a 200-event burst can
+      // span more than a second under load. Assert the rolling-window invariant
+      // instead of a fixed total, and wait for the burst to drain.
+      const heard = [];
+      clientB.on('typing', () => heard.push(Date.now()));
+      for (let i = 0; i < 200; i += 1) clientA.emit('typing', { to: bob.user.id, state: true });
 
-    clientA.close();
-    clientB.close();
-    await closeServer(server, io);
+      const start = Date.now();
+      let last = -1;
+      while ((heard.length === 0 || heard.length !== last) && Date.now() - start < 10_000) {
+        last = heard.length;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      assert.ok(heard.length > 0, 'first events should still relay');
+
+      let maxInWindow = 0;
+      for (let i = 0; i < heard.length; i += 1) {
+        let count = 0;
+        for (let j = i; j < heard.length && heard[j] - heard[i] < 1000; j += 1) count += 1;
+        maxInWindow = Math.max(maxInWindow, count);
+      }
+      assert.ok(maxInWindow <= 15, `expected at most 15 relays per rolling second, got ${maxInWindow}`);
+    } finally {
+      clientA.close();
+      clientB.close();
+      await closeServer(server, io);
+    }
   });
 
   test('sending a message pushes a live message:new event to both rooms', async () => {
