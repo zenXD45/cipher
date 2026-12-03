@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Lock, XIcon } from 'lucide-react';
+import { Bell, Lock, XIcon } from 'lucide-react';
 import { Dialog as DialogPrimitive } from 'radix-ui';
 import {
   Dialog,
@@ -15,6 +15,15 @@ import { useChat } from '../context/ChatContext.jsx';
 import { api, setToken } from '../lib/api.js';
 import * as keyStore from '../lib/keyStore.js';
 import { generateKeyPair } from '../lib/crypto.js';
+import {
+  PUSH_BLOCKED,
+  PUSH_DISABLED,
+  PUSH_UNSUPPORTED,
+  currentPushSubscription,
+  disablePush,
+  enablePush,
+  pushSupported
+} from '../lib/push.js';
 
 function Group({ title, children }) {
   return (
@@ -61,6 +70,11 @@ export default function ProfileModal({ onClose }) {
   const [blockedLoading, setBlockedLoading] = useState(true);
   const [blockedError, setBlockedError] = useState('');
   const [unblockingId, setUnblockingId] = useState(null);
+  const [pushOn, setPushOn] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushHint, setPushHint] = useState(
+    'Get a generic alert when a new sealed message arrives.'
+  );
 
   useEffect(() => {
     setUsername(user?.username || '');
@@ -124,6 +138,55 @@ export default function ProfileModal({ onClose }) {
       setBlockedError(err.message);
     } finally {
       setUnblockingId(null);
+    }
+  }
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      if (!pushSupported()) {
+        if (alive) setPushHint(PUSH_UNSUPPORTED);
+        return;
+      }
+      try {
+        const state = await api.pushPublicKey();
+        if (!alive) return;
+        if (!state?.enabled || !state.publicKey) {
+          setPushHint(PUSH_DISABLED);
+          return;
+        }
+        const subscription = await currentPushSubscription();
+        if (!alive) return;
+        if (subscription) {
+          setPushOn(true);
+          setPushHint('Notifications are on for this device.');
+        } else if (Notification.permission === 'denied') {
+          setPushHint(PUSH_BLOCKED);
+        }
+      } catch {
+        if (alive) setPushHint('Notifications are unavailable right now.');
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  async function togglePush() {
+    if (pushBusy) return;
+    if (!pushSupported()) {
+      setPushHint(PUSH_UNSUPPORTED);
+      return;
+    }
+    setPushBusy(true);
+    try {
+      const result = pushOn ? await disablePush() : await enablePush();
+      setPushOn(pushOn ? false : Boolean(result.ok));
+      setPushHint(result.guidance);
+    } catch {
+      setPushHint('Could not update notifications on this device.');
+    } finally {
+      setPushBusy(false);
     }
   }
 
@@ -359,6 +422,41 @@ export default function ProfileModal({ onClose }) {
                 seals against it; anyone reading your messages needs the private half, which never
                 leaves this device.
               </p>
+            </Group>
+
+            <Group title="Notifications">
+              <div className="rounded-[9px] border border-line bg-bg p-3">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-ink-muted">
+                    <Bell size={12} aria-hidden="true" />
+                    Notifications
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={pushOn}
+                    aria-label="Notifications"
+                    onClick={togglePush}
+                    disabled={pushBusy}
+                    className={`push-toggle inline-flex h-6 w-11 shrink-0 items-center rounded-full border border-transparent transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 ${
+                      pushOn ? 'bg-brand' : 'bg-line-strong'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`size-5 rounded-full bg-surface-raised shadow-sm transition-transform ${
+                        pushOn ? 'translate-x-[22px]' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+                <p
+                  className="push-hint mt-2 text-[12.5px] leading-relaxed text-ink-faint"
+                  role="status"
+                >
+                  {pushHint}
+                </p>
+              </div>
             </Group>
 
             <Group title="Password">

@@ -5,6 +5,7 @@ import { Message } from '../models/Message.js';
 import { Invite } from '../models/Invite.js';
 import { Connection } from '../models/Connection.js';
 import { Block } from '../models/Block.js';
+import { PushSubscription } from '../models/PushSubscription.js';
 import { canAccessPeer, connectionPair, hiddenPeerIds } from '../utils/access.js';
 import { sanitizeAvatar, validateUsername } from './auth.controller.js';
 
@@ -187,6 +188,7 @@ export async function deleteAccount(req, res) {
   await Connection.deleteMany({ $or: [{ a: req.userId }, { b: req.userId }] });
   await Block.deleteMany({ $or: [{ blockerId: req.userId }, { blockedId: req.userId }] });
   await Message.deleteMany({ $or: [{ senderId: req.userId }, { recipientId: req.userId }] });
+  await PushSubscription.deleteMany({ userId: req.userId });
   await User.deleteOne({ _id: req.userId });
   res.json({ ok: true });
 }

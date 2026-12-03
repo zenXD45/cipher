@@ -77,5 +77,8 @@ export const api = {
   previewInvite: (token) => request('/api/invites/preview', { method: 'POST', body: { token } }),
   acceptInvite: (token) => request('/api/invites/accept', { method: 'POST', body: { token } }),
   invites: () => request('/api/invites'),
-  revokeInvite: (id) => request(`/api/invites/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  revokeInvite: (id) => request(`/api/invites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  pushPublicKey: () => request('/api/push/public-key'),
+  subscribePush: (body) => request('/api/push/subscribe', { method: 'POST', body }),
+  unsubscribePush: (endpoint) => request('/api/push/subscribe', { method: 'DELETE', body: { endpoint } })
 };

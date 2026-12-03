@@ -259,7 +259,10 @@ async function main() {
       NODE_ENV: 'test',
       MONGODB_URL: `mongodb://127.0.0.1:27017/cipher_browser_${suffix}`,
       FRONTEND_URL: BASE,
-      JWT_SECRET: `browser-secret-${suffix}`
+      JWT_SECRET: `browser-secret-${suffix}`,
+      VAPID_PUBLIC_KEY: '',
+      VAPID_PRIVATE_KEY: '',
+      VAPID_SUBJECT: ''
     }
   });
   log(backend, 'api');
@@ -1442,6 +1445,78 @@ step = 'key warning'
     )
   );
   await closeInviteDialog(page);
+
+step = 'push: notifications control'
+  // Notification permission is never granted here; the API also runs with
+  // VAPID unset, so the control must stay off and explain itself.
+  const pushnoteCtx = await browser.createBrowserContext();
+  const pushnotePage = await pushnoteCtx.newPage();
+  await pushnotePage.setViewport({ width: 1280, height: 900 });
+  const pushnoteErrors = [];
+  pushnotePage.on('pageerror', (e) => pushnoteErrors.push(String(e)));
+  const pushnoteName = `pushnote${suffix}`;
+  const pushnoteSignup = await fetch(`${BASE}/api/auth/signup`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      username: pushnoteName,
+      password: PASSWORD,
+      email: `${pushnoteName}@example.com`
+    })
+  });
+  check('pushnote account created', pushnoteSignup.status === 201, `status=${pushnoteSignup.status}`);
+  const pushnoteAccount = await pushnoteSignup.json();
+  await pushnotePage.evaluateOnNewDocument(
+    (token) => localStorage.setItem('cipher:token', token),
+    pushnoteAccount.token
+  );
+  await pushnotePage.goto(BASE, { waitUntil: 'domcontentloaded' });
+  await settle(pushnotePage);
+  await waitFor(pushnotePage, () => pushnotePage.$('.sidebar .wordmark'), 12000, 'pushnote shell');
+  await pushnotePage.click('button[aria-label="Settings"]');
+  await waitFor(pushnotePage, () => pushnotePage.$('[role="dialog"]'), 6000, 'pushnote settings');
+  const pushnoteToggle = await waitFor(
+    pushnotePage,
+    () => pushnotePage.$('.push-toggle'),
+    5000,
+    'pushnote toggle'
+  );
+  check('pushnote Notifications control present', Boolean(pushnoteToggle));
+  check(
+    'pushnote Notifications control labelled',
+    (await pushnotePage.$eval('.push-toggle', (el) => el.getAttribute('aria-label'))) ===
+      'Notifications'
+  );
+  check(
+    'pushnote toggle starts off',
+    (await pushnotePage.$eval('.push-toggle', (el) => el.getAttribute('aria-checked'))) === 'false'
+  );
+  const pushnoteGuidance = await waitFor(
+    pushnotePage,
+    async () => {
+      const el = await pushnotePage.$('.push-hint');
+      if (!el) return null;
+      const text = (await el.evaluate((e) => e.textContent)).trim();
+      return /not configured|unavailable|support/i.test(text) ? text : null;
+    },
+    5000,
+    'pushnote guidance'
+  );
+  check('pushnote disabled guidance shown', Boolean(pushnoteGuidance), pushnoteGuidance);
+  await pushnoteToggle.click();
+  await pwd(300);
+  const pushnoteAfter = await pushnotePage.$eval('.push-hint', (el) => el.textContent.trim());
+  check(
+    'pushnote toggle shows guidance without crashing',
+    /not configured|blocked|support|unavailable/i.test(pushnoteAfter),
+    pushnoteAfter
+  );
+  check(
+    'pushnote toggle stays off when push is disabled',
+    (await pushnotePage.$eval('.push-toggle', (el) => el.getAttribute('aria-checked'))) === 'false'
+  );
+  check('pushnote no page errors', pushnoteErrors.length === 0, pushnoteErrors.slice(0, 2).join(' | '));
+  await pushnoteCtx.close();
 
 step = "console audit"
   const consoleOnlyErrors = [...consoleErrors, ...bConsoleErrors, ...eConsoleErrors].filter(

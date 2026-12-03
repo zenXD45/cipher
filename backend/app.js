@@ -10,6 +10,7 @@ import * as auth from './controllers/auth.controller.js';
 import * as users from './controllers/users.controller.js';
 import * as messages from './controllers/messages.controller.js';
 import * as invites from './controllers/invites.controller.js';
+import * as push from './controllers/push.controller.js';
 
 const staticDir = path.join(config.root, '..', 'frontend', 'dist');
 
@@ -26,6 +27,7 @@ export function createApp(overrides = {}) {
     fontSrc: ["'self'"],
     imgSrc: ["'self'", 'data:', 'https:'],
     connectSrc: ["'self'", 'ws:', 'wss:'],
+    workerSrc: ["'self'"],
     objectSrc: ["'none'"],
     baseUri: ["'self'"],
     formAction: ["'self'"],
@@ -89,6 +91,14 @@ export function createApp(overrides = {}) {
     legacyHeaders: false,
     skip: () => cfg.isTest && !cfg.testRatelimit
   });
+  const pushLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: cfg.testRatelimit ? 3 : 30,
+    keyGenerator: (req) => String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
 
   app.use('/api/invites', (_req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -141,6 +151,10 @@ export function createApp(overrides = {}) {
   api.get('/messages/:userId', requireAuth, messages.getThread);
   api.post('/messages/:userId', requireAuth, messages.send);
   api.post('/messages/:id/read', requireAuth, messages.markRead);
+
+  api.get('/push/public-key', requireAuth, push.getPublicKey);
+  api.post('/push/subscribe', requireAuth, pushLimiter, push.subscribe);
+  api.delete('/push/subscribe', requireAuth, pushLimiter, push.unsubscribe);
 
   app.use('/api', api);
 
