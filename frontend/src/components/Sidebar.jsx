@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Lock, LogOut, Moon, Search, Settings, Sun, UserPlus, X } from 'lucide-react';
 import Avatar from './Avatar.jsx';
 import InviteDialog from './InviteDialog.jsx';
+import { useAliases } from '../context/AliasContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useChat } from '../context/ChatContext.jsx';
 
@@ -23,6 +24,7 @@ const iconButton =
 
 export default function Sidebar({ onOpenSettings, isDark, onToggleTheme }) {
   const { user, logout } = useAuth();
+  const { resolve } = useAliases();
   const { conversations, selectedPeerId, openPeer, refreshConversations } = useChat();
   const [query, setQuery] = useState('');
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -35,7 +37,9 @@ export default function Sidebar({ onOpenSettings, isDark, onToggleTheme }) {
 
   const q = query.trim().toLowerCase();
   const rows = q
-    ? conversations.filter((row) => (row.peerName || '').toLowerCase().includes(q))
+    ? conversations.filter((row) =>
+        `${row.peerName || ''} ${resolve(row.peerId, '')}`.toLowerCase().includes(q)
+      )
     : conversations;
 
   return (
@@ -172,6 +176,7 @@ export default function Sidebar({ onOpenSettings, isDark, onToggleTheme }) {
         ) : null}
         {rows.map((row) => {
           const active = selectedPeerId === row.peerId;
+          const displayName = resolve(row.peerId, row.peerName);
           return (
             <button
               type="button"
@@ -187,7 +192,7 @@ export default function Sidebar({ onOpenSettings, isDark, onToggleTheme }) {
               <span className="conv-meta min-w-0 flex-1">
                 <span className="conv-top flex min-w-0 items-baseline justify-between gap-2">
                   <strong className="conv-name min-w-0 truncate text-[14px] font-medium text-ink">
-                    {row.peerName}
+                    {displayName}
                   </strong>
                   {row.lastAt && (
                     <time className="conv-time tabular shrink-0 text-[11.5px] text-ink-faint">
@@ -197,7 +202,9 @@ export default function Sidebar({ onOpenSettings, isDark, onToggleTheme }) {
                 </span>
                 <span className="conv-preview mt-0.5 flex items-center gap-1 text-[11.5px] text-ink-faint">
                   <Lock size={11} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
-                  <span className="truncate">Sealed</span>
+                  <span className="truncate">
+                    {displayName === row.peerName ? 'Sealed' : row.peerName}
+                  </span>
                 </span>
               </span>
               {row.unread > 0 && (
