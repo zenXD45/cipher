@@ -6,6 +6,7 @@ import { Button } from './ui/button.jsx';
 import { Textarea } from './ui/textarea.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useChat } from '../context/ChatContext.jsx';
+import SafetyNumberDialog from './SafetyNumberDialog.jsx';
 import { MAX_MESSAGE_CHARS, buildAad, openMessage } from '../lib/crypto.js';
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
@@ -176,13 +177,17 @@ export default function ChatWindow() {
     busy,
     sendError,
     loadError,
+    keyWarning,
+    peerVerified,
     closePeer,
     loadOlder,
     send,
-    emitTyping
+    emitTyping,
+    markVerified
   } = useChat();
 
   const [text, setText] = useState('');
+  const [verifyOpen, setVerifyOpen] = useState(false);
   const listRef = useRef(null);
   const typingTimer = useRef(null);
 
@@ -266,6 +271,16 @@ export default function ChatWindow() {
           <Icon name="lock" size={11} strokeWidth={2} />
           E2EE Active
         </span>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="chat-verify h-7 shrink-0 rounded-full px-2 text-[11px] font-semibold text-accent-text hover:bg-accent-soft hover:text-accent-text"
+          aria-label="Verify encryption key"
+          onClick={() => setVerifyOpen(true)}
+        >
+          {peerVerified ? 'Verified' : 'Verify'}
+        </Button>
       </header>
 
       <div className="chat-body relative flex min-h-0 flex-1 flex-col">
@@ -313,6 +328,27 @@ export default function ChatWindow() {
         </div>
       </div>
 
+      {keyWarning ? (
+        <div
+          className="key-warning mx-3 mb-1 flex shrink-0 flex-col gap-2 rounded-[9px] border border-danger-soft bg-danger-soft px-3 py-2.5 text-[12.5px] leading-snug text-danger sm:flex-row sm:items-center"
+          role="alert"
+        >
+          <p className="min-w-0 flex-1">
+            <span className="font-semibold">Their security key changed.</span>{' '}
+            Verify the new safety number before sending anything sensitive.
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="key-warning-verify h-7 shrink-0 self-start rounded-[7px] border-danger-soft bg-transparent px-2.5 text-[11.5px] font-semibold text-danger hover:bg-transparent hover:text-danger sm:self-auto"
+            onClick={() => setVerifyOpen(true)}
+          >
+            Verify
+          </Button>
+        </div>
+      ) : null}
+
       <form
         className="composer flex shrink-0 items-end gap-2.5 border-t border-line-soft px-3 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
         onSubmit={handleSend}
@@ -357,6 +393,15 @@ export default function ChatWindow() {
         <p className="inline-error composer-error bg-danger-soft px-5 py-2 text-[13px] text-danger" role="alert">
           {sendError}
         </p>
+      ) : null}
+
+      {verifyOpen ? (
+        <SafetyNumberDialog
+          peer={peer}
+          verified={peerVerified}
+          onVerify={markVerified}
+          onClose={() => setVerifyOpen(false)}
+        />
       ) : null}
     </section>
   );

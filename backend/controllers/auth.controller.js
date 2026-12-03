@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { User } from '../models/User.js';
 import { signToken } from '../utils/token.js';
+import { profilePeers } from './users.controller.js';
 import config from '../config/index.js';
 
 const BCRYPT_ROUNDS = 10;
@@ -117,10 +118,25 @@ export async function storeKey(req, res) {
   const fingerprint = crypto.createHash('sha256').update(der).digest('hex');
   if (fingerprint.length !== 64) return res.status(500).json({ error: 'Could not fingerprint key' });
 
+  const changed = req.user.activeKey?.fingerprint !== fingerprint;
   await User.updateOne(
     { _id: req.userId },
     { $set: { activeKey: { spki, fingerprint, updatedAt: new Date() } } }
   );
+
+  // Peers only need to hear about an actual rotation. Re-uploads happen on every sign-in.
+  const io = req.app.get('io');
+  if (changed && io) {
+    const peers = await profilePeers(req.userId);
+    const payload = {
+      id: req.userId,
+      username: req.user.username,
+      avatar: req.user.avatar || '',
+      publicKey: { spki, fingerprint }
+    };
+    for (const peerId of peers) io.to(`user:${peerId}`).emit('profile:update', payload);
+  }
+
   res.status(201).json({ fingerprint });
 }
 

@@ -116,6 +116,26 @@ async function rowByName(page, name) {
   return null;
 }
 
+async function keywarnRotate() {
+  // pageB's token may already be stale (another context logged bob out), so mint a fresh one.
+  const login = await fetch(`${BASE}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: BOB, password: PASSWORD })
+  });
+  if (!login.ok) throw new Error(`key rotation login failed (${login.status})`);
+  const { token } = await login.json();
+  const bytes = crypto.getRandomValues(new Uint8Array(294));
+  const spki = Buffer.from(bytes).toString('base64');
+  const res = await fetch(`${BASE}/api/auth/keys`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({ spki })
+  });
+  if (!res.ok) throw new Error(`key rotation failed (${res.status})`);
+  return res.json();
+}
+
 async function createInvite(page) {
   await page.click('.invite-entry');
   await waitFor(page, () => page.$('[role="dialog"]'), 5000, 'invite dialog');
@@ -927,6 +947,101 @@ step = 'audit: semantics'
   );
   await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'no-preference' }]);
   await page.setViewport({ width: 1280, height: 900 });
+
+step = 'key warning'
+  // An earlier fresh-device login may already have rotated bob's key. Settle that
+  // baseline through the UI so the rotation below is the one under test.
+  if (await page.$('.key-warning')) {
+    await page.click('.key-warning-verify');
+    await waitFor(page, () => page.$('.safety-verify'), 5000, 'baseline verify button');
+    await page.click('.safety-verify');
+    await waitFor(page, async () => !(await page.$('.key-warning')), 5000, 'baseline warning cleared');
+    await page.click('.safety-dialog button[aria-label="Close"]');
+    await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'baseline dialog closed');
+  }
+  check('no key warning before rotation', !(await page.$('.key-warning')));
+
+  await keywarnRotate();
+  check(
+    'key rotation shows a warning before sending',
+    Boolean(await waitFor(page, () => page.$('.key-warning'), 8000, 'key change warning'))
+  );
+  check(
+    'warning sits before the composer',
+    await page.evaluate(() => {
+      const warning = document.querySelector('.key-warning');
+      const composer = document.querySelector('.composer');
+      return Boolean(
+        warning &&
+          composer &&
+          warning.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING
+      );
+    })
+  );
+  check(
+    'warning explains the key changed',
+    (await page.$eval('.key-warning', (e) => e.textContent)).includes('security key changed')
+  );
+
+  await page.click('.key-warning-verify');
+  await waitFor(page, () => page.$('.safety-dialog .safety-number'), 5000, 'safety number dialog');
+  const safetyNumberText = await page.$eval('.safety-number', (e) => e.textContent.trim());
+  check(
+    'safety number is 12 groups of 5 digits',
+    /^(\d{5} ){11}\d{5}$/.test(safetyNumberText),
+    safetyNumberText
+  );
+  const safetyFingerprints = await page.$$eval('.safety-fingerprint', (els) =>
+    els.map((e) => e.textContent.trim())
+  );
+  check(
+    'safety dialog shows both fingerprints',
+    safetyFingerprints.length === 2 &&
+      safetyFingerprints.every((f) => /^([0-9a-f]{8} ){7}[0-9a-f]{8}$/.test(f)),
+    JSON.stringify(safetyFingerprints)
+  );
+  check('safety dialog offers verification', Boolean(await page.$('.safety-verify')));
+
+  // Closing and reopening the thread must not silently clear the warning.
+  await page.click('.safety-dialog button[aria-label="Close"]');
+  await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'safety dialog closed');
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await settle(page);
+  await waitFor(page, () => page.$('.sidebar .wordmark'), 12000, 'key warning reload shell');
+  const keywarnRow = await waitFor(page, () => rowByName(page, BOB), 8000, 'bob row after rotation');
+  await keywarnRow.click();
+  check(
+    'warning survives close/reopen until verified',
+    Boolean(await waitFor(page, () => page.$('.key-warning'), 8000, 'warning after reload'))
+  );
+
+  await page.click('.key-warning-verify');
+  await waitFor(page, () => page.$('.safety-verify'), 5000, 'verify button after reload');
+  check(
+    'safety number is stable across reloads',
+    (await page.$eval('.safety-number', (e) => e.textContent.trim())) === safetyNumberText
+  );
+  await page.click('.safety-verify');
+  check(
+    'marking verified clears the warning',
+    await waitFor(page, async () => !(await page.$('.key-warning')), 5000, 'warning cleared')
+  );
+  check(
+    'verified state is shown in the header',
+    (await page.$eval('.chat-verify', (e) => e.textContent.trim())) === 'Verified'
+  );
+  await page.click('.safety-dialog button[aria-label="Close"]');
+  await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'verified dialog closed');
+
+  await keywarnRotate();
+  check(
+    'a further rotation brings the warning back',
+    Boolean(await waitFor(page, () => page.$('.key-warning'), 8000, 'second warning'))
+  );
+  check(
+    'prior verification is invalidated',
+    (await page.$eval('.chat-verify', (e) => e.textContent.trim())) === 'Verify'
+  );
 
   step = 'audit: signup labels';
   const ctxD = await browser.createBrowserContext();

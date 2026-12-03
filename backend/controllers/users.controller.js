@@ -20,7 +20,7 @@ function profileFor(user) {
   };
 }
 
-async function profilePeers(userId) {
+export async function profilePeers(userId) {
   const connections = await Connection.find({ $or: [{ a: userId }, { b: userId }] })
     .select('a b')
     .lean();
