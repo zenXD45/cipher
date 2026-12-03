@@ -70,6 +70,24 @@ Notes:
   Render, and the backend serves `frontend/dist` (no CORS, no
   `VITE_API_URL`).
 
+### Push notifications (optional)
+
+Push is off unless all three VAPID values are set on the API:
+
+- `VAPID_PUBLIC_KEY` — public application server key
+- `VAPID_PRIVATE_KEY` — private application server key (keep secret)
+- `VAPID_SUBJECT` — contact URI, e.g. `mailto:admin@example.com`
+
+Generate a pair once with `cd backend && npx web-push generate-vapid-keys`
+and set the three variables on Render (or in `backend/.env` locally). Never
+commit real keys. With any value missing the API reports push as disabled
+and the app keeps the Notifications toggle off.
+
+Notifications are intentionally generic (“Cipher — New sealed message”).
+The service worker is served from `frontend/public/sw.js`; redeploy the
+frontend (Cloudflare Pages/Vercel) after changing it. Notification permission
+is requested only when the user turns the toggle on in Settings.
+
 ## Tests
 
 ```sh
