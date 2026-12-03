@@ -48,8 +48,13 @@ export async function subscribe(req, res) {
       { upsert: true, setDefaultsOnInsert: true }
     );
   } catch (err) {
-    // A concurrent upsert can win the unique endpoint index first.
+    // A concurrent upsert can win the unique endpoint index first; retry
+    // without upsert so the caller still owns the endpoint row.
     if (err?.code !== 11000) throw err;
+    await PushSubscription.updateOne(
+      { endpoint },
+      { $set: { userId: req.userId, keys: { p256dh, auth } } }
+    );
   }
 
   res.status(201).json({ ok: true });
