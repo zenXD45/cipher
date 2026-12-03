@@ -15,6 +15,9 @@ const isTest = env === 'test';
 const isDevelopment = !isProduction && !isTest;
 const usesDevSecret = env === 'development' || env === 'test';
 const jwtTtlDays = Math.min(Math.max(Number.parseInt(readEnv('JWT_TTL_DAYS', '7'), 10) || 7, 1), 30);
+const vapidPublicKey = readEnv('VAPID_PUBLIC_KEY');
+const vapidPrivateKey = readEnv('VAPID_PRIVATE_KEY');
+const vapidSubject = readEnv('VAPID_SUBJECT');
 
 const config = {
   root,
@@ -32,6 +35,10 @@ const config = {
   jwtTtlDays,
   googleClientId: readEnv('GOOGLE_CLIENT_ID'),
   googleClientSecret: readEnv('GOOGLE_CLIENT_SECRET'),
+  vapidPublicKey,
+  vapidPrivateKey,
+  vapidSubject,
+  pushEnabled: Boolean(vapidPublicKey && vapidPrivateKey && vapidSubject),
   bodyLimitBytes: 96 * 1024,
   firefoxCspFallback: true
 };

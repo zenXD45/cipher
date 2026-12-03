@@ -3,6 +3,7 @@ import { Message } from '../models/Message.js';
 import { User } from '../models/User.js';
 import { Connection } from '../models/Connection.js';
 import { canAccessPeer } from '../utils/access.js';
+import { notifyNewMessage } from '../utils/push.js';
 
 const THREAD_PAGE = 30;
 const THREAD_MAX = 100;
@@ -235,6 +236,8 @@ export async function send(req, res) {
     req.app.get('io').to(senderRoom).emit('message:new', { ...base, mine: true });
     req.app.get('io').to(recipientRoom).emit('message:new', { ...base, mine: false });
   }
+
+  notifyNewMessage(recipientId);
 
   res.status(201).json({ message: { ...base, mine: String(doc.senderId) === req.userId } });
 }
