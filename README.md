@@ -56,6 +56,11 @@ cd backend && npm run smoke     # end-to-end smoke against a running server
 cd backend && npm run browser:test  # full browser E2E (Chromium)
 ```
 
+CI runs the backend suite, smoke, production dependency audit, frontend
+lint/build, and the browser suite on every push and pull request
+(`.github/workflows/ci.yml`). The browser job installs Chrome for Testing;
+no local Chrome setup is needed in CI.
+
 ## Trust model
 
 - Content keys are generated per message and never transmitted; AES-GCM keys live only
