@@ -13,7 +13,7 @@ import {
 } from '../utils/deviceCrypto.js';
 import { issueChallenge, consumeChallenge, consumeBootstrapToken } from '../utils/bootstrap.js';
 import { publicIdentity, validateIdentityPayload } from '../utils/identity.js';
-import { currentStatement, storeStatement, assertOneDelta, DeviceListError } from '../utils/deviceLists.js';
+import { storeStatement, assertOneDelta, DeviceListError } from '../utils/deviceLists.js';
 import { profilePeers } from './users.controller.js';
 
 const PENDING_CAP = 3;
@@ -506,8 +506,9 @@ export async function certifyDevice(req, res) {
     return res.status(400).json({ error: 'Invalid device list signature' });
   }
 
+  const previousList = req.user.deviceList; // { statement, signature, epoch } snapshot
   try {
-    assertOneDelta(currentStatement(req.user), deviceList, { type: 'add', deviceId: target.deviceId });
+    assertOneDelta(previousList?.statement ?? null, deviceList, { type: 'add', deviceId: target.deviceId });
   } catch (err) {
     if (err instanceof DeviceListError) return res.status(err.status).json({ error: err.message });
     throw err;
@@ -519,20 +520,43 @@ export async function certifyDevice(req, res) {
   }
 
   const newEpoch = deviceList.epoch;
-  await Device.updateOne(
-    { _id: target._id },
-    {
-      $set: {
-        certificate,
-        status: 'certified',
-        certifiedBy: approver.deviceId,
-        certifiedEpoch: newEpoch,
-        lastSeenAt: new Date()
-      },
-      $unset: { expiresAt: 1, revokedEpoch: 1 }
+
+  // Store the signed list first, with a compare-and-swap on the previous epoch,
+  // so a concurrent certify loses the race cleanly instead of leaving a device
+  // certified but absent from the signed list (D11/D21).
+  try {
+    await storeStatement(req.userId, deviceList, statementSignature);
+  } catch (err) {
+    if (err instanceof DeviceListError) return res.status(err.status).json({ error: err.message });
+    throw err;
+  }
+
+  try {
+    await Device.updateOne(
+      { _id: target._id },
+      {
+        $set: {
+          certificate,
+          status: 'certified',
+          certifiedBy: approver.deviceId,
+          certifiedEpoch: newEpoch,
+          lastSeenAt: new Date()
+        },
+        $unset: { expiresAt: 1, revokedEpoch: 1 }
+      }
+    );
+  } catch (err) {
+    // Roll the signed list back so a failed device write cannot strand a
+    // certified-but-unlisted device. Best-effort: only reverts if the epoch has
+    // not advanced again since our write.
+    if (previousList) {
+      await User.updateOne(
+        { _id: req.userId, 'deviceList.epoch': newEpoch },
+        { $set: { deviceList: previousList } }
+      ).catch(() => {});
     }
-  );
-  await storeStatement(req.userId, deviceList, statementSignature);
+    throw err;
+  }
 
   const certified = await Device.findOne({ _id: target._id }).lean();
 

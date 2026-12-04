@@ -16,11 +16,22 @@ export function currentStatement(user) {
   return user?.deviceList?.statement ?? null;
 }
 
+// Atomically stores the next statement only if the stored epoch is still the
+// previous one (compare-and-swap). Epoch 1 matches an absent/empty list. This
+// makes the device-list advance single-winner so a concurrent certify cannot
+// mark two devices certified while only one lands in the signed list (D11/D21).
 export async function storeStatement(userId, statement, signature) {
-  await User.updateOne(
-    { _id: userId },
-    { $set: { deviceList: { statement, signature, epoch: statement.epoch } } }
-  );
+  const prevEpoch = statement.epoch - 1;
+  const filter =
+    prevEpoch === 0
+      ? { _id: userId, $or: [{ 'deviceList.epoch': { $exists: false } }, { 'deviceList.epoch': { $lt: 1 } }] }
+      : { _id: userId, 'deviceList.epoch': prevEpoch };
+  const result = await User.updateOne(filter, {
+    $set: { deviceList: { statement, signature, epoch: statement.epoch } }
+  });
+  if (result.matchedCount === 0) {
+    throw new DeviceListError('Device list already advanced', 409);
+  }
 }
 
 // Validates `next` as `previous` plus exactly the one expected change. Throws

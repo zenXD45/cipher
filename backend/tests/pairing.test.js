@@ -7,6 +7,7 @@ import { User } from '../models/User.js';
 import { Device } from '../models/Device.js';
 import { Pairing } from '../models/Pairing.js';
 import { makeIdentity, makeDevice, makeDeviceList, signRequest } from './deviceFixtures.js';
+import { storeStatement, DeviceListError } from '../utils/deviceLists.js';
 
 let app;
 
@@ -426,5 +427,81 @@ describe('device pairing and certification', () => {
       .set('content-type', 'application/json')
       .send(certBody);
     assert.equal(res.status, 403);
+  });
+
+  test('storeStatement is one-winner per epoch (compare-and-swap)', async () => {
+    const { userId } = await bootstrapUser(`cas${uniq()}`);
+    assert.equal((await User.findById(userId).lean()).deviceList.epoch, 1);
+
+    const next = { v: 1, userId, epoch: 2, masterFingerprint: 'a'.repeat(64), devices: [] };
+    const other = { v: 1, userId, epoch: 2, masterFingerprint: 'a'.repeat(64), devices: [{ deviceId: 'x' }] };
+
+    await storeStatement(userId, next, 'sig-next');
+    assert.equal((await User.findById(userId).lean()).deviceList.epoch, 2);
+
+    // A second write for the same next epoch loses the CAS.
+    await assert.rejects(
+      storeStatement(userId, other, 'sig-other'),
+      (err) => err instanceof DeviceListError && err.status === 409
+    );
+
+    // A forward transition still succeeds after the conflict (no stuck list).
+    await storeStatement(userId, { ...next, epoch: 3 }, 'sig-three');
+    assert.equal((await User.findById(userId).lean()).deviceList.epoch, 3);
+  });
+
+  test('concurrent certifies for different devices are single-winner', async () => {
+    const { reg, userId, identityResult, approver } = await bootstrapUser(`race${uniq()}`);
+    const targetA = await seedPending(userId, identityResult);
+    const targetB = await seedPending(userId, identityResult);
+
+    const startA = await startPair({ reg, approver, deviceId: targetA.device.deviceId });
+    const startB = await startPair({ reg, approver, deviceId: targetB.device.deviceId });
+
+    const bodyFor = (target, pairId) => {
+      const { statement, signature } = makeDeviceList(
+        userId,
+        identityResult,
+        [approver, certifiedEntry(target, 2)],
+        2
+      );
+      return JSON.stringify({
+        pairId,
+        certificate: target.certificate,
+        deviceList: statement,
+        statementSignature: signature
+      });
+    };
+    const bodyA = bodyFor(targetA, startA.res.body.pairId);
+    const bodyB = bodyFor(targetB, startB.res.body.pairId);
+
+    const [resA, resB] = await Promise.all([
+      request(app)
+        .post(`/api/devices/${targetA.device.deviceId}/certify`)
+        .set(auth(reg.token))
+        .set(signRequest(approver, 'POST', `/api/devices/${targetA.device.deviceId}/certify`, bodyA))
+        .set('content-type', 'application/json')
+        .send(bodyA),
+      request(app)
+        .post(`/api/devices/${targetB.device.deviceId}/certify`)
+        .set(auth(reg.token))
+        .set(signRequest(approver, 'POST', `/api/devices/${targetB.device.deviceId}/certify`, bodyB))
+        .set('content-type', 'application/json')
+        .send(bodyB)
+    ]);
+
+    assert.deepEqual([resA.status, resB.status].sort((a, b) => a - b), [200, 409]);
+
+    const user = await User.findById(userId).lean();
+    assert.equal(user.deviceList.epoch, 2);
+    const listedIds = user.deviceList.statement.devices.map((d) => d.deviceId);
+
+    const winnerId = (resA.status === 200 ? resA : resB).body.device.deviceId;
+    const loserId = winnerId === targetA.device.deviceId ? targetB.device.deviceId : targetA.device.deviceId;
+    assert.ok(listedIds.includes(winnerId));
+    assert.ok(!listedIds.includes(loserId));
+
+    assert.equal((await Device.findOne({ userId, deviceId: winnerId }).lean()).status, 'certified');
+    assert.equal((await Device.findOne({ userId, deviceId: loserId }).lean()).status, 'pending');
   });
 });
