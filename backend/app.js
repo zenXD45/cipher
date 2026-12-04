@@ -6,6 +6,7 @@ import cors from 'cors';
 import { rateLimit } from 'express-rate-limit';
 import config from './config/index.js';
 import { requireAuth, optionalAuth } from './middleware/auth.js';
+import { requireDeviceSignature } from './middleware/deviceAuth.js';
 import * as auth from './controllers/auth.controller.js';
 import * as users from './controllers/users.controller.js';
 import * as messages from './controllers/messages.controller.js';
@@ -55,7 +56,16 @@ export function createApp(overrides = {}) {
         return callback(null, false);
       },
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'sentry-trace', 'baggage']
+      allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'sentry-trace',
+        'baggage',
+        'X-Cipher-Device',
+        'X-Cipher-Timestamp',
+        'X-Cipher-Nonce',
+        'X-Cipher-Signature'
+      ]
     })
   );
 
@@ -139,6 +149,14 @@ export function createApp(overrides = {}) {
     legacyHeaders: false,
     skip: () => cfg.isTest && !cfg.testRatelimit
   });
+  const deviceRenameLimiter = rateLimit({
+    windowMs: 60 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 60,
+    keyGenerator: (req) => String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
 
   app.use('/api/invites', (_req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -163,7 +181,16 @@ export function createApp(overrides = {}) {
     }
     next();
   });
-  app.use('/api/devices', express.json({ limit: '4kb', type: ['application/json'] }));
+  app.use(
+    '/api/devices',
+    express.json({
+      limit: '4kb',
+      type: ['application/json'],
+      verify: (req, _res, buf) => {
+        req.rawBody = buf;
+      }
+    })
+  );
   app.use('/api/identity', (req, res, next) => {
     const length = Number(req.headers['content-length']);
     if (Number.isFinite(length) && length > 12 * 1024) {
@@ -176,7 +203,15 @@ export function createApp(overrides = {}) {
   // Raw envelope forwarder; must be registered before the JSON body parsers.
   app.post('/api/sentry-tunnel', sentryTunnelLimiter, handleSentryTunnel);
 
-  app.use(express.json({ limit: cfg.bodyLimitBytes, type: ['application/json'] }));
+  app.use(
+    express.json({
+      limit: cfg.bodyLimitBytes,
+      type: ['application/json'],
+      verify: (req, _res, buf) => {
+        req.rawBody = buf;
+      }
+    })
+  );
   app.use(express.urlencoded({ extended: false }));
 
   app.get('/health', (_req, res) =>
@@ -219,6 +254,20 @@ export function createApp(overrides = {}) {
 
   api.post('/devices', requireAuth, deviceRegisterLimiter, devices.registerDevice);
   api.get('/devices', requireAuth, devices.listDevices);
+  api.patch(
+    '/devices/:id',
+    requireAuth,
+    deviceRenameLimiter,
+    (req, res, next) => {
+      const length = Number(req.headers['content-length']);
+      if (Number.isFinite(length) && length > 2048) {
+        return res.status(413).json({ error: 'Payload too large' });
+      }
+      next();
+    },
+    requireDeviceSignature({ allow: ['pending', 'certified'], mustMatchParam: 'id' }),
+    devices.renameDevice
+  );
   api.post('/identity/challenge', requireAuth, identityChallengeLimiter, devices.createBootstrapChallenge);
   api.post('/identity/reauth-challenge', requireAuth, identityChallengeLimiter, devices.createReauthChallenge);
   api.post('/identity/bootstrap', requireAuth, identityBootstrapLimiter, devices.bootstrapIdentity);

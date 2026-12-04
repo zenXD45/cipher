@@ -106,6 +106,14 @@ export async function registerDevice(req, res) {
   res.status(201).json({ device: publicDevice(device) });
 }
 
+export async function renameDevice(req, res) {
+  const name = normalizeName(req.body?.name);
+  if (!name) return res.status(400).json({ error: 'A device name (up to 40 characters) is required' });
+
+  const device = await Device.findByIdAndUpdate(req.device._id, { $set: { name } }, { new: true }).lean();
+  res.json({ device: publicDevice(device) });
+}
+
 export async function listDevices(req, res) {
   const [devices, user] = await Promise.all([
     Device.find({
