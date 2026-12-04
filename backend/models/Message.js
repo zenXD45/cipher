@@ -9,13 +9,33 @@ const sealedCopySchema = new mongoose.Schema(
   { _id: false }
 );
 
+const keyCopySchema = new mongoose.Schema(
+  {
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    deviceId: { type: String, required: true },
+    keyId: { type: String, required: true },
+    wrappedKey: { type: String, required: true }
+  },
+  { _id: false }
+);
+
 const messageSchema = new mongoose.Schema({
   senderId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
   recipientId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
   payload: {
-    forSender: { type: sealedCopySchema, required: true },
-    forRecipient: { type: sealedCopySchema, required: true }
+    forSender: { type: sealedCopySchema },
+    forRecipient: { type: sealedCopySchema },
+    v: { type: Number, enum: [2] },
+    ct: { type: String },
+    iv: { type: String },
+    alg: { type: String },
+    keys: { type: [keyCopySchema] }
   },
+  senderDeviceId: { type: String },
+  senderDevice: { type: mongoose.Schema.Types.Mixed },
+  senderEpoch: { type: Number },
+  recipientEpoch: { type: Number },
+  signature: { type: String },
   keyId: { type: String, match: /^[0-9a-f]{64}$/ },
   nonce: { type: String },
   readAt: { type: Date, default: null, index: true },
