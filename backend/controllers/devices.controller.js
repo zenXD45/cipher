@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { Device } from '../models/Device.js';
 import { Pairing } from '../models/Pairing.js';
+import { PushSubscription } from '../models/PushSubscription.js';
 import { User } from '../models/User.js';
 import {
   parseSpki,
@@ -13,7 +14,7 @@ import {
 } from '../utils/deviceCrypto.js';
 import { issueChallenge, consumeChallenge, consumeBootstrapToken } from '../utils/bootstrap.js';
 import { publicIdentity, validateIdentityPayload } from '../utils/identity.js';
-import { storeStatement, assertOneDelta, DeviceListError } from '../utils/deviceLists.js';
+import { storeStatement, currentStatement, assertOneDelta, DeviceListError } from '../utils/deviceLists.js';
 import { profilePeers } from './users.controller.js';
 
 const PENDING_CAP = 3;
@@ -586,4 +587,104 @@ export async function certifyDevice(req, res) {
     device: publicDevice(certified),
     deviceList: { statement: deviceList, signature: statementSignature, epoch: newEpoch }
   });
+}
+
+// Revokes a device, signed by a certified device of the same user. A certified
+// target must be removed from the signed list at epoch + 1 (MSK-signed, CAS
+// stored); a pending target is a denial authorized by the caller's signature
+// alone. Revoked rows and their certificates are kept for attribution.
+export async function revokeDevice(req, res) {
+  const body = req.body || {};
+
+  if (!req.user.identity) return res.status(400).json({ error: 'Account has no identity' });
+
+  const target = await Device.findOne({ userId: req.userId, deviceId: req.params.id }).lean();
+  if (!target) return res.status(404).json({ error: 'Device not found' });
+  if (target.status === 'revoked') return res.status(409).json({ error: 'Device already revoked' });
+
+  let newList = null;
+  if (target.status === 'certified') {
+    const certifiedCount = await Device.countDocuments({ userId: req.userId, status: 'certified' });
+    if (certifiedCount <= 1) {
+      return res.status(409).json({ error: 'The last certified device cannot be revoked' });
+    }
+
+    const listError = validateDeviceListPayload(body.deviceList, body.statementSignature);
+    if (listError) return res.status(400).json({ error: listError });
+
+    const identity = { userId: req.userId, ...publicIdentity(req.user) };
+    if (!verifyDeviceList(body.deviceList, body.statementSignature, identity.masterSpki)) {
+      return res.status(400).json({ error: 'Invalid device list signature' });
+    }
+
+    try {
+      assertOneDelta(currentStatement(req.user), body.deviceList, {
+        type: 'revoke',
+        deviceId: target.deviceId
+      });
+    } catch (err) {
+      if (err instanceof DeviceListError) return res.status(err.status).json({ error: err.message });
+      throw err;
+    }
+
+    try {
+      await storeStatement(req.userId, body.deviceList, body.statementSignature);
+    } catch (err) {
+      if (err instanceof DeviceListError) return res.status(err.status).json({ error: err.message });
+      throw err;
+    }
+
+    await Device.updateOne(
+      { _id: target._id },
+      { $set: { status: 'revoked', revokedEpoch: body.deviceList.epoch }, $unset: { expiresAt: 1 } }
+    );
+
+    newList = { statement: body.deviceList, signature: body.statementSignature, epoch: body.deviceList.epoch };
+  } else {
+    // Pending denial: the target is not in the signed list, so the epoch is not
+    // advanced and no list statement is required (D13/D16).
+    await Device.updateOne({ _id: target._id }, { $set: { status: 'revoked' }, $unset: { expiresAt: 1 } });
+    await Pairing.deleteOne({ userId: req.userId, newDeviceId: target.deviceId });
+  }
+
+  // The revoked device was the legacy activeKey owner (device #1): clear the
+  // mirror. `identity` and `deviceList` are untouched.
+  if (req.user.activeKey && target.messageFingerprint === req.user.activeKey.fingerprint) {
+    await User.updateOne({ _id: req.userId }, { $unset: { activeKey: 1 } });
+  }
+
+  await PushSubscription.deleteMany({ userId: req.userId, deviceId: target.deviceId });
+
+  const revoked = await Device.findOne({ _id: target._id }).lean();
+
+  const io = req.app.get('io');
+  if (io) {
+    io.to(`device:${target.deviceId}`).emit('device:revoked', { deviceId: target.deviceId });
+    io.to(`user:${req.userId}`).emit('device:revoked', { deviceId: target.deviceId });
+
+    const user = await User.findById(req.userId).lean();
+    const peers = await profilePeers(req.userId);
+    const payload = {
+      id: String(user._id),
+      username: user.username,
+      avatar: user.avatar || '',
+      publicKey: user.activeKey
+        ? { spki: user.activeKey.spki, fingerprint: user.activeKey.fingerprint }
+        : null,
+      identity: publicIdentity(user),
+      deviceList: user.deviceList
+        ? { statement: user.deviceList.statement, signature: user.deviceList.signature, epoch: user.deviceList.epoch }
+        : null
+    };
+    for (const peerId of peers) io.to(`user:${peerId}`).emit('profile:update', payload);
+
+    io.in(`device:${target.deviceId}`).disconnectSockets(true);
+    const sockets = await io.in(`user:${req.userId}`).fetchSockets();
+    for (const socket of sockets) {
+      if (socket.deviceId === target.deviceId) socket.disconnect(true);
+    }
+  }
+
+  if (newList) return res.json({ deviceList: newList });
+  return res.json({ device: publicDevice(revoked) });
 }

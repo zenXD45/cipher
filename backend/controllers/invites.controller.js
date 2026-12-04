@@ -114,7 +114,7 @@ export async function acceptInvite(req, res) {
     creatorId = existing.creatorId;
   }
 
-  const inviter = await User.findById(creatorId).select('username avatar activeKey').lean();
+  const inviter = await User.findById(creatorId).select('username avatar activeKey identity').lean();
   if (!inviter) return invalid(res);
   if (await isBlocked(me, creatorId)) return invalid(res);
 
@@ -125,7 +125,7 @@ export async function acceptInvite(req, res) {
       id: String(inviter._id),
       username: inviter.username,
       avatar: inviter.avatar || '',
-      hasKey: Boolean(inviter.activeKey)
+      hasKey: Boolean(inviter.identity || inviter.activeKey)
     }
   });
 }

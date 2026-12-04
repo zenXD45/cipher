@@ -14,7 +14,7 @@ function profileFor(user) {
     id: String(user._id),
     username: user.username,
     avatar: user.avatar || '',
-    hasKey: Boolean(user.activeKey),
+    hasKey: Boolean(user.identity || user.activeKey),
     publicKey: user.activeKey
       ? { spki: user.activeKey.spki, fingerprint: user.activeKey.fingerprint }
       : null,
@@ -55,7 +55,7 @@ async function hasRelationship(me, peerId) {
 
 export async function getUser(req, res) {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'No such user' });
-  const user = await User.findById(req.params.id).select('username avatar activeKey createdAt').lean();
+  const user = await User.findById(req.params.id).select('username avatar activeKey identity createdAt').lean();
   if (!user) return res.status(404).json({ error: 'No such user' });
 
   if (String(user._id) !== req.userId) {

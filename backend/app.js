@@ -181,6 +181,14 @@ export function createApp(overrides = {}) {
     legacyHeaders: false,
     skip: () => cfg.isTest && !cfg.testRatelimit
   });
+  const revokeLimiter = rateLimit({
+    windowMs: 60 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 10,
+    keyGenerator: (req) => String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
 
   app.use('/api/invites', (_req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -313,6 +321,13 @@ export function createApp(overrides = {}) {
     certifyLimiter,
     requireDeviceSignature({ allow: ['certified'] }),
     devices.certifyDevice
+  );
+  api.delete(
+    '/devices/:id',
+    requireAuth,
+    revokeLimiter,
+    requireDeviceSignature({ allow: ['certified'] }),
+    devices.revokeDevice
   );
   api.post('/identity/challenge', requireAuth, identityChallengeLimiter, devices.createBootstrapChallenge);
   api.post('/identity/reauth-challenge', requireAuth, identityChallengeLimiter, devices.createReauthChallenge);

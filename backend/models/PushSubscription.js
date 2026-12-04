@@ -12,6 +12,7 @@ const pushSubscriptionSchema = new mongoose.Schema({
 });
 
 pushSubscriptionSchema.index({ userId: 1, endpoint: 1 }, { unique: true });
+pushSubscriptionSchema.index({ userId: 1, deviceId: 1 });
 
 export const PushSubscription =
   mongoose.models.PushSubscription || mongoose.model('PushSubscription', pushSubscriptionSchema);
