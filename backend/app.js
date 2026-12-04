@@ -11,6 +11,7 @@ import * as users from './controllers/users.controller.js';
 import * as messages from './controllers/messages.controller.js';
 import * as invites from './controllers/invites.controller.js';
 import * as push from './controllers/push.controller.js';
+import * as devices from './controllers/devices.controller.js';
 import { handleSentryTunnel } from './instrument.js';
 
 const staticDir = path.join(config.root, '..', 'frontend', 'dist');
@@ -114,6 +115,31 @@ export function createApp(overrides = {}) {
     skip: () => cfg.isTest && !cfg.testRatelimit
   });
 
+  const deviceRegisterLimiter = rateLimit({
+    windowMs: 60 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 20,
+    keyGenerator: (req) => String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
+  const identityChallengeLimiter = rateLimit({
+    windowMs: 60 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 10,
+    keyGenerator: (req) => String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
+  const identityBootstrapLimiter = rateLimit({
+    windowMs: 60 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 10,
+    keyGenerator: (req) => String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
+
   app.use('/api/invites', (_req, res, next) => {
     res.set('Cache-Control', 'no-store');
     res.set('X-Robots-Tag', 'noindex, nofollow');
@@ -129,6 +155,23 @@ export function createApp(overrides = {}) {
 
   app.use('/api/invites', express.json({ limit: '2kb', type: ['application/json'] }));
   app.use('/api/invites', express.urlencoded({ limit: '2kb', extended: false }));
+
+  app.use('/api/devices', (req, res, next) => {
+    const length = Number(req.headers['content-length']);
+    if (Number.isFinite(length) && length > 4096) {
+      return res.status(413).json({ error: 'Payload too large' });
+    }
+    next();
+  });
+  app.use('/api/devices', express.json({ limit: '4kb', type: ['application/json'] }));
+  app.use('/api/identity', (req, res, next) => {
+    const length = Number(req.headers['content-length']);
+    if (Number.isFinite(length) && length > 12 * 1024) {
+      return res.status(413).json({ error: 'Payload too large' });
+    }
+    next();
+  });
+  app.use('/api/identity', express.json({ limit: '12kb', type: ['application/json'] }));
 
   // Raw envelope forwarder; must be registered before the JSON body parsers.
   app.post('/api/sentry-tunnel', sentryTunnelLimiter, handleSentryTunnel);
@@ -173,6 +216,12 @@ export function createApp(overrides = {}) {
   api.get('/push/public-key', requireAuth, push.getPublicKey);
   api.post('/push/subscribe', requireAuth, pushLimiter, push.subscribe);
   api.delete('/push/subscribe', requireAuth, pushLimiter, push.unsubscribe);
+
+  api.post('/devices', requireAuth, deviceRegisterLimiter, devices.registerDevice);
+  api.get('/devices', requireAuth, devices.listDevices);
+  api.post('/identity/challenge', requireAuth, identityChallengeLimiter, devices.createBootstrapChallenge);
+  api.post('/identity/reauth-challenge', requireAuth, identityChallengeLimiter, devices.createReauthChallenge);
+  api.post('/identity/bootstrap', requireAuth, identityBootstrapLimiter, devices.bootstrapIdentity);
 
   app.use('/api', api);
 

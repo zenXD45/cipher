@@ -1,8 +1,7 @@
-import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { User } from '../models/User.js';
 import { signToken } from '../utils/token.js';
-import { profilePeers } from './users.controller.js';
+import { issueBootstrapToken } from '../utils/bootstrap.js';
 import config from '../config/index.js';
 
 const BCRYPT_ROUNDS = 10;
@@ -77,7 +76,11 @@ export async function signup(req, res) {
   });
 
   const token = signToken(user._id, user.tokenVersion || 0);
-  res.status(201).json({ token, user: publicUser(user) });
+  const payload = { token, user: publicUser(user) };
+  if (!user.identity && !user.activeKey) {
+    payload.bootstrapToken = await issueBootstrapToken(user._id);
+  }
+  res.status(201).json(payload);
 }
 
 export function validateUsername(username) {
@@ -102,7 +105,11 @@ export async function login(req, res) {
   }
 
   const token = signToken(user._id, user.tokenVersion || 0);
-  res.json({ token, user: publicUser(user) });
+  const payload = { token, user: publicUser(user) };
+  if (!user.identity && !user.activeKey) {
+    payload.bootstrapToken = await issueBootstrapToken(user._id);
+  }
+  res.json(payload);
 }
 
 export async function me(req, res) {
@@ -135,43 +142,9 @@ export async function updateSettings(req, res) {
   res.json({ settings: userSettings(user) });
 }
 
-export async function storeKey(req, res) {
-  const spki = req.body?.spki;
-  if (typeof spki !== 'string' || !/^[\w+/]+={0,2}$/.test(spki)) {
-    return res.status(400).json({ error: 'A public key in base64 DER (SPKI) is required' });
-  }
-  let der;
-  try {
-    der = Buffer.from(spki, 'base64');
-  } catch {
-    return res.status(400).json({ error: 'Public key is not valid base64' });
-  }
-  if (der.length === 0 || der.length > 2048) {
-    return res.status(400).json({ error: 'Public key has an invalid length' });
-  }
-  const fingerprint = crypto.createHash('sha256').update(der).digest('hex');
-  if (fingerprint.length !== 64) return res.status(500).json({ error: 'Could not fingerprint key' });
-
-  const changed = req.user.activeKey?.fingerprint !== fingerprint;
-  await User.updateOne(
-    { _id: req.userId },
-    { $set: { activeKey: { spki, fingerprint, updatedAt: new Date() } } }
-  );
-
-  // Peers only need to hear about an actual rotation. Re-uploads happen on every sign-in.
-  const io = req.app.get('io');
-  if (changed && io) {
-    const peers = await profilePeers(req.userId);
-    const payload = {
-      id: req.userId,
-      username: req.user.username,
-      avatar: req.user.avatar || '',
-      publicKey: { spki, fingerprint }
-    };
-    for (const peerId of peers) io.to(`user:${peerId}`).emit('profile:update', payload);
-  }
-
-  res.status(201).json({ fingerprint });
+export async function storeKey(_req, res) {
+  // `activeKey` no longer rotates; public keys are managed per device (D14).
+  res.status(410).json({ error: 'Public keys are now managed per device' });
 }
 
 export async function googleLogin(req, res) {
@@ -228,7 +201,11 @@ export async function googleLogin(req, res) {
   }
 
   const jwt = signToken(user._id, user.tokenVersion || 0);
-  res.json({ token: jwt, user: publicUser(user) });
+  const payload = { token: jwt, user: publicUser(user) };
+  if (!user.identity && !user.activeKey) {
+    payload.bootstrapToken = await issueBootstrapToken(user._id);
+  }
+  res.json(payload);
 }
 
 export async function logout(req, res) {

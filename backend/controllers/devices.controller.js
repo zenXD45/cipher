@@ -1,0 +1,346 @@
+import crypto from 'node:crypto';
+import { Device } from '../models/Device.js';
+import { User } from '../models/User.js';
+import {
+  parseSpki,
+  fingerprintSpki,
+  verifyRoleCert,
+  verifyDeviceCert,
+  verifyDeviceList,
+  validateDeviceListDelta,
+  deviceListCanonical
+} from '../utils/deviceCrypto.js';
+import { issueChallenge, consumeChallenge, consumeBootstrapToken } from '../utils/bootstrap.js';
+import { publicIdentity, validateIdentityPayload } from '../utils/identity.js';
+
+const PENDING_CAP = 3;
+const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
+const DEVICE_ID_RE = /^[0-9a-f]{32}$/;
+
+// NFC-normalize and strip Cf/Cc/bidi controls; cap at 40 code points (the
+// grapheme limit). Untrusted metadata, never used for trust decisions.
+function normalizeName(value) {
+  if (typeof value !== 'string') return null;
+  let name = value.normalize('NFC');
+  name = name.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f]/g, '');
+  name = name.trim();
+  if (name.length === 0 || [...name].length > 40) return null;
+  return name;
+}
+
+function publicDevice(device) {
+  return {
+    deviceId: device.deviceId,
+    name: device.name,
+    messageSpki: device.messageSpki,
+    messageFingerprint: device.messageFingerprint,
+    signSpki: device.signSpki,
+    signFingerprint: device.signFingerprint,
+    certificate: device.certificate || null,
+    status: device.status,
+    certifiedEpoch: device.certifiedEpoch ?? null,
+    revokedEpoch: device.revokedEpoch ?? null,
+    lastSeenAt: device.lastSeenAt ?? null,
+    createdAt: device.createdAt ?? null
+  };
+}
+
+export async function registerDevice(req, res) {
+  const body = req.body || {};
+  const name = normalizeName(body.name);
+  if (!name) return res.status(400).json({ error: 'A device name (up to 40 characters) is required' });
+
+  let messageFingerprint;
+  let signFingerprint;
+  try {
+    parseSpki(body.messageSpki, 'rsa');
+    parseSpki(body.signSpki, 'ecdsa');
+    messageFingerprint = fingerprintSpki(body.messageSpki);
+    signFingerprint = fingerprintSpki(body.signSpki);
+  } catch {
+    return res.status(400).json({ error: 'Invalid device keys' });
+  }
+
+  const existing = await Device.findOne({
+    userId: req.userId,
+    $or: [{ messageFingerprint }, { signFingerprint }]
+  }).lean();
+
+  if (existing) {
+    const samePair =
+      existing.messageFingerprint === messageFingerprint &&
+      existing.signFingerprint === signFingerprint;
+    if (!samePair) return res.status(409).json({ error: 'A key is already registered to another device' });
+    if (existing.status === 'revoked') return res.status(409).json({ error: 'This device has been revoked' });
+
+    const update = { lastSeenAt: new Date() };
+    if (existing.status === 'pending') update.expiresAt = new Date(Date.now() + PENDING_TTL_MS);
+    const refreshed = await Device.findOneAndUpdate(
+      { _id: existing._id },
+      { $set: update },
+      { new: true }
+    ).lean();
+    return res.status(200).json({ device: publicDevice(refreshed) });
+  }
+
+  const pending = await Device.countDocuments({
+    userId: req.userId,
+    status: 'pending',
+    expiresAt: { $gt: new Date() }
+  });
+  if (pending >= PENDING_CAP) return res.status(429).json({ error: 'Too many pending devices' });
+
+  const device = await Device.create({
+    userId: req.userId,
+    deviceId: crypto.randomBytes(16).toString('hex'),
+    name,
+    messageSpki: body.messageSpki,
+    messageFingerprint,
+    signSpki: body.signSpki,
+    signFingerprint,
+    status: 'pending',
+    lastSeenAt: new Date(),
+    expiresAt: new Date(Date.now() + PENDING_TTL_MS)
+  });
+
+  res.status(201).json({ device: publicDevice(device) });
+}
+
+export async function listDevices(req, res) {
+  const [devices, user] = await Promise.all([
+    Device.find({
+      userId: req.userId,
+      $or: [{ status: { $ne: 'pending' } }, { expiresAt: { $gt: new Date() } }]
+    })
+      .sort({ createdAt: 1 })
+      .lean(),
+    User.findById(req.userId).select('deviceList').lean()
+  ]);
+
+  const deviceList = user?.deviceList
+    ? { statement: user.deviceList.statement, signature: user.deviceList.signature, epoch: user.deviceList.epoch }
+    : null;
+
+  res.json({ devices: devices.map(publicDevice), deviceList });
+}
+
+export async function createBootstrapChallenge(req, res) {
+  if (req.user.identity) return res.status(409).json({ error: 'Identity already bootstrapped' });
+  if (!req.user.activeKey) return res.status(400).json({ error: 'No legacy key to challenge' });
+
+  const { challengeId, ciphertext } = await issueChallenge(req.userId, 'bootstrap-key');
+  res.status(201).json({ challengeId, ciphertext });
+}
+
+export async function createReauthChallenge(req, res) {
+  if (!req.user.googleId) return res.status(400).json({ error: 'Re-auth challenge requires a Google account' });
+
+  const { plaintext, expiresAt } = await issueChallenge(req.userId, 'google-reauth');
+  res.status(201).json({ nonce: plaintext, expiresAt });
+}
+
+function validateDevicePayload(device) {
+  if (!device || typeof device !== 'object' || Array.isArray(device)) {
+    return 'A device payload is required';
+  }
+  const allowed = ['deviceId', 'name', 'messageSpki', 'signSpki', 'certificate'];
+  for (const key of Object.keys(device)) {
+    if (!allowed.includes(key)) return `Unexpected device field "${key}"`;
+  }
+  if (typeof device.deviceId !== 'string' || !DEVICE_ID_RE.test(device.deviceId)) {
+    return 'Invalid deviceId';
+  }
+  if (!normalizeName(device.name)) return 'Invalid device name';
+  if (typeof device.messageSpki !== 'string' || typeof device.signSpki !== 'string') {
+    return 'Device keys are required';
+  }
+  if (typeof device.certificate !== 'string' || device.certificate.length === 0) {
+    return 'A device certificate is required';
+  }
+  return null;
+}
+
+function validateDeviceListPayload(deviceList, statementSignature) {
+  if (!deviceList || typeof deviceList !== 'object' || Array.isArray(deviceList)) {
+    return 'A device list is required';
+  }
+  if (typeof statementSignature !== 'string' || statementSignature.length === 0) {
+    return 'A statement signature is required';
+  }
+  return null;
+}
+
+// An already-bootstrapped account: an identical retry is 200, anything else 409.
+async function respondToRetry(req, res, user) {
+  const body = req.body || {};
+  const identityError = validateIdentityPayload(body.identity);
+  if (identityError) return res.status(400).json({ error: identityError });
+
+  const storedIdentity = publicIdentity(user);
+  for (const key of Object.keys(storedIdentity)) {
+    if (body.identity[key] !== storedIdentity[key]) {
+      return res.status(409).json({ error: 'Identity mismatch' });
+    }
+  }
+
+  const device = await Device.findOne({ userId: req.userId, certifiedEpoch: 1 }).lean();
+  const submitted = body.device;
+  if (
+    !device ||
+    !submitted ||
+    typeof submitted !== 'object' ||
+    submitted.deviceId !== device.deviceId ||
+    submitted.messageSpki !== device.messageSpki ||
+    submitted.signSpki !== device.signSpki ||
+    submitted.certificate !== device.certificate
+  ) {
+    return res.status(409).json({ error: 'Device mismatch' });
+  }
+
+  const storedList = user.deviceList;
+  let sameList = false;
+  if (storedList && storedList.signature === body.statementSignature) {
+    try {
+      sameList =
+        deviceListCanonical(storedList.statement) === deviceListCanonical(body.deviceList);
+    } catch {
+      sameList = false;
+    }
+  }
+  if (!sameList) return res.status(409).json({ error: 'Device list mismatch' });
+
+  res.status(200).json({
+    identity: storedIdentity,
+    device: publicDevice(device),
+    deviceList: { statement: storedList.statement, signature: storedList.signature, epoch: storedList.epoch }
+  });
+}
+
+export async function bootstrapIdentity(req, res) {
+  const userId = req.userId;
+  const user = await User.findById(userId).lean();
+  if (!user) return res.status(401).json({ error: 'Account no longer exists' });
+  if (user.identity) return respondToRetry(req, res, user);
+
+  const body = req.body || {};
+
+  const identityError = validateIdentityPayload(body.identity);
+  if (identityError) return res.status(400).json({ error: identityError });
+
+  const deviceError = validateDevicePayload(body.device);
+  if (deviceError) return res.status(400).json({ error: deviceError });
+
+  const listError = validateDeviceListPayload(body.deviceList, body.statementSignature);
+  if (listError) return res.status(400).json({ error: listError });
+
+  const statement = body.deviceList;
+  const signature = body.statementSignature;
+
+  const identity = { userId, ...body.identity };
+  try {
+    parseSpki(identity.masterSpki, 'ecdsa');
+    parseSpki(identity.selfSigningSpki, 'ecdsa');
+    parseSpki(identity.userSigningSpki, 'ecdsa');
+    parseSpki(body.device.messageSpki, 'rsa');
+    parseSpki(body.device.signSpki, 'ecdsa');
+  } catch {
+    return res.status(400).json({ error: 'Invalid identity or device key' });
+  }
+
+  if (
+    fingerprintSpki(identity.masterSpki) !== identity.masterFingerprint ||
+    fingerprintSpki(identity.selfSigningSpki) !== identity.selfSigningFingerprint ||
+    fingerprintSpki(identity.userSigningSpki) !== identity.userSigningFingerprint
+  ) {
+    return res.status(400).json({ error: 'Identity fingerprint mismatch' });
+  }
+
+  if (!verifyRoleCert(identity, 'self-signing') || !verifyRoleCert(identity, 'user-signing')) {
+    return res.status(400).json({ error: 'Invalid role certificate' });
+  }
+
+  const deviceForCert = {
+    userId,
+    deviceId: body.device.deviceId,
+    messageSpki: body.device.messageSpki,
+    signSpki: body.device.signSpki,
+    certificate: body.device.certificate
+  };
+  if (!verifyDeviceCert(identity, deviceForCert)) {
+    return res.status(400).json({ error: 'Invalid device certificate' });
+  }
+
+  if (statement.userId !== userId) {
+    return res.status(400).json({ error: 'Device list userId mismatch' });
+  }
+  if (!verifyDeviceList(statement, signature, identity.masterSpki)) {
+    return res.status(400).json({ error: 'Invalid device list signature' });
+  }
+  const delta = validateDeviceListDelta(null, statement, {
+    type: 'add',
+    deviceId: body.device.deviceId
+  });
+  if (!delta.ok) return res.status(400).json({ error: delta.error });
+
+  const messageFingerprint = fingerprintSpki(body.device.messageSpki);
+  const signFingerprint = fingerprintSpki(body.device.signSpki);
+  const listed = statement.devices[0];
+  if (listed.messageFingerprint !== messageFingerprint || listed.signFingerprint !== signFingerprint) {
+    return res.status(400).json({ error: 'Device list does not match the device' });
+  }
+
+  if (user.activeKey) {
+    if (messageFingerprint !== user.activeKey.fingerprint) {
+      return res.status(409).json({ error: 'Device key does not match the legacy key' });
+    }
+    if (!(await consumeChallenge(userId, 'bootstrap-key', body.challengeId, body.challenge))) {
+      return res.status(400).json({ error: 'Invalid or expired challenge' });
+    }
+  } else if (!(await consumeBootstrapToken(userId, body.bootstrapToken))) {
+    return res.status(400).json({ error: 'Invalid or expired bootstrap token' });
+  }
+
+  const deviceDoc = await Device.findOneAndUpdate(
+    { userId, deviceId: body.device.deviceId },
+    {
+      $set: {
+        name: normalizeName(body.device.name),
+        messageSpki: body.device.messageSpki,
+        messageFingerprint,
+        signSpki: body.device.signSpki,
+        signFingerprint,
+        certificate: body.device.certificate,
+        status: 'certified',
+        certifiedEpoch: 1,
+        lastSeenAt: new Date()
+      },
+      $unset: { expiresAt: 1, revokedEpoch: 1 }
+    },
+    { new: true, upsert: true, setDefaultsOnInsert: true }
+  ).lean();
+
+  const identityDoc = {
+    masterSpki: identity.masterSpki,
+    masterFingerprint: identity.masterFingerprint,
+    selfSigningSpki: identity.selfSigningSpki,
+    selfSigningFingerprint: identity.selfSigningFingerprint,
+    selfSigningCert: identity.selfSigningCert,
+    userSigningSpki: identity.userSigningSpki,
+    userSigningFingerprint: identity.userSigningFingerprint,
+    userSigningCert: identity.userSigningCert
+  };
+
+  await User.updateOne(
+    { _id: userId },
+    {
+      $set: { identity: identityDoc, deviceList: { statement, signature, epoch: statement.epoch } },
+      $unset: { bootstrap: 1 }
+    }
+  );
+
+  res.status(201).json({
+    identity: identityDoc,
+    device: publicDevice(deviceDoc),
+    deviceList: { statement, signature, epoch: statement.epoch }
+  });
+}
