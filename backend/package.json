@@ -12,6 +12,7 @@
     "browser:test": "NODE_ENV=test node scripts/browser-test.js"
   },
   "dependencies": {
+    "@sentry/node": "^11.23.0",
     "bcryptjs": "^3.0.2",
     "cors": "^2.8.5",
     "express": "^5.1.0",

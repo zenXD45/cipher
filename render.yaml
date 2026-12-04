@@ -1,8 +1,8 @@
 # Render Blueprint — Cipher API
 #
 # Render Dashboard → New → Blueprint → this repo.
-# Required env you fill in (sync: false): MONGODB_URL, FRONTEND_URL.
-# JWT_SECRET is generated automatically.
+# Required env you fill in (sync: false): MONGODB_URL, FRONTEND_URL, SENTRY_DSN, SENTRY_WEB_DSN.
+# JWT_SECRET is generated automatically; Sentry is optional but recommended.
 #
 # FRONTEND_URL is the CORS allowlist for HTTP and the WebSocket handshake:
 # set it to the exact frontend origin (https://<app>.pages.dev or
@@ -29,3 +29,13 @@ services:
         sync: false # mongodb+srv://user:pass@cluster0.xxxxx.mongodb.net/cipher?retryWrites=true&w=majority
       - key: FRONTEND_URL
         sync: false # https://<your-app>.vercel.app
+      - key: SENTRY_DSN
+        sync: false # Cipher API project DSN
+      - key: SENTRY_WEB_DSN
+        sync: false # Cipher Web project DSN; allowlisted for /api/sentry-tunnel
+      - key: SENTRY_ENVIRONMENT
+        value: production
+      - key: SENTRY_TRACES_SAMPLE_RATE
+        value: "0.1"
+      - key: SENTRY_RELEASE
+        sync: false

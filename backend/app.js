@@ -11,6 +11,7 @@ import * as users from './controllers/users.controller.js';
 import * as messages from './controllers/messages.controller.js';
 import * as invites from './controllers/invites.controller.js';
 import * as push from './controllers/push.controller.js';
+import { handleSentryTunnel } from './instrument.js';
 
 const staticDir = path.join(config.root, '..', 'frontend', 'dist');
 
@@ -26,7 +27,13 @@ export function createApp(overrides = {}) {
     styleSrc: ["'self'", "'unsafe-inline'"],
     fontSrc: ["'self'"],
     imgSrc: ["'self'", 'data:', 'https:'],
-    connectSrc: ["'self'", 'ws:', 'wss:'],
+    connectSrc: [
+      "'self'",
+      'ws:',
+      'wss:',
+      'https://*.ingest.sentry.io',
+      'https://*.ingest.us.sentry.io'
+    ],
     workerSrc: ["'self'"],
     objectSrc: ["'none'"],
     baseUri: ["'self'"],
@@ -47,7 +54,7 @@ export function createApp(overrides = {}) {
         return callback(null, false);
       },
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization']
+      allowedHeaders: ['Content-Type', 'Authorization', 'sentry-trace', 'baggage']
     })
   );
 
@@ -99,6 +106,13 @@ export function createApp(overrides = {}) {
     legacyHeaders: false,
     skip: () => cfg.isTest && !cfg.testRatelimit
   });
+  const sentryTunnelLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: cfg.testRatelimit ? 2 : 30,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
 
   app.use('/api/invites', (_req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -115,6 +129,10 @@ export function createApp(overrides = {}) {
 
   app.use('/api/invites', express.json({ limit: '2kb', type: ['application/json'] }));
   app.use('/api/invites', express.urlencoded({ limit: '2kb', extended: false }));
+
+  // Raw envelope forwarder; must be registered before the JSON body parsers.
+  app.post('/api/sentry-tunnel', sentryTunnelLimiter, handleSentryTunnel);
+
   app.use(express.json({ limit: cfg.bodyLimitBytes, type: ['application/json'] }));
   app.use(express.urlencoded({ extended: false }));
 

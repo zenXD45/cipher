@@ -32,12 +32,18 @@ database on **MongoDB Atlas (M0)**.
    `mongodb+srv://user:pass@cluster0.xxxxx.mongodb.net/cipher?retryWrites=true&w=majority`
    URL-encode special characters in the password (`@` → `%40`, etc.).
 2. **Render** — New → Blueprint → this repo (`render.yaml` at the root).
-   Set `MONGODB_URL`; `JWT_SECRET` is generated. Health check: `/health`.
+   Set `MONGODB_URL` and `SENTRY_DSN`; `JWT_SECRET` is generated. Health
+   check: `/health`.
 3. **Cloudflare Pages** — Workers & Pages → Create → Pages → Connect to
    Git. Select this repo, set **Root directory: `frontend`**, build
    command `npm run build`, output directory `dist`, and add:
    - `VITE_API_URL=https://<api>.onrender.com` (no trailing slash; baked
      in at build time)
+   - `VITE_SENTRY_DSN` — Sentry **Cipher Web** project DSN
+   - `VITE_SENTRY_ENVIRONMENT=production`
+   - `VITE_SENTRY_TRACES_SAMPLE_RATE=0.1`
+   - `SENTRY_AUTH_TOKEN` — optional; uploads hidden source maps for
+     readable production stack traces
    - `NODE_VERSION=22` (required by the shadcn/`cn` toolchain)
 
    `frontend/public/_headers` supplies the CSP and security headers and is
@@ -88,6 +94,35 @@ The service worker is served from `frontend/public/sw.js`; redeploy the
 frontend (Cloudflare Pages/Vercel) after changing it. Notification permission
 is requested only when the user turns the toggle on in Settings.
 
+### Error monitoring (Sentry, optional)
+
+Two Sentry projects in `hornet-vf`:
+
+- **Cipher API** (`cipher-api`, Node) — set `SENTRY_DSN` on Render, plus
+  `SENTRY_WEB_DSN` (the Cipher Web DSN) so `/api/sentry-tunnel` can forward
+  browser events. Optional: `SENTRY_ENVIRONMENT`,
+  `SENTRY_TRACES_SAMPLE_RATE`, `SENTRY_RELEASE`.
+- **Cipher Web** (`cipher-web`, React) — set `VITE_SENTRY_DSN` at Cloudflare
+  build time. Optional: `VITE_SENTRY_ENVIRONMENT`,
+  `VITE_SENTRY_TRACES_SAMPLE_RATE`, `VITE_SENTRY_RELEASE`.
+
+Browser events go to `POST /api/sentry-tunnel` instead of Sentry directly,
+because ad blockers (uBlock, Helium) drop direct Sentry ingest. The API only
+forwards envelopes whose DSN is in `SENTRY_WEB_DSN`; it is rate-limited and
+never an open proxy. The browser sends no cookies or auth headers with
+tunnel requests.
+
+Without a DSN the SDK is not initialized and nothing is sent; the test suite
+and CI stay offline. To upload source maps, create a Sentry org token with
+`Project: Read & Write` and `Release: Admin`, then add it as
+`SENTRY_AUTH_TOKEN` to the Cloudflare build environment. The Vite plugin is
+skipped when the token is absent, so local builds still work.
+
+Crash reports include stack traces, breadcrumbs, and traces. Request bodies,
+headers, cookies, query strings, user identity, and stack-frame variables are
+scrubbed before sending, and Session Replay is deliberately not enabled
+because the DOM can contain decrypted messages. CSP allows Sentry ingest.
+
 ## Tests
 
 ```sh
@@ -112,5 +147,8 @@ no local Chrome setup is needed in CI.
 - Each account holds an RSA-OAEP keypair in IndexedDB under `keyPair:<userId>`.
   A different browser/device is a different identity and shows
   "encrypted for a different device" instead of plaintext.
+- Crash reports go to Sentry with request bodies, headers, cookies, query
+  strings, user identity, stack-frame locals, and replay disabled. The
+  decrypting browser still holds the only copy of the private key.
 - No forward secrecy: message keys are static. Directionality, readability and honesty
   about crypto state are the point — not rolling session keys.

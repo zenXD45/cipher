@@ -1,3 +1,4 @@
+import './instrument.js';
 import http from 'node:http';
 import mongoose from 'mongoose';
 import { createServer } from 'node:http';
