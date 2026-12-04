@@ -161,6 +161,9 @@ test('tampered certificates fail', () => {
 
   const badDevice = { ...device, certificate: tamperB64(device.certificate) };
   assert.equal(verifyDeviceCert(user, badDevice), false);
+
+  const otherUserDevice = { ...device, userId: '64b000000000000000000009' };
+  assert.equal(verifyDeviceCert(user, otherUserDevice), false);
 });
 
 test('device list canonical is order-independent', () => {
@@ -193,6 +196,10 @@ test('tampered device list fails', () => {
 
   const wrongMaster = spki(genEc().publicKey);
   assert.equal(verifyDeviceList(statement, signature, wrongMaster), false);
+
+  // Fail closed rather than throwing on malformed inputs.
+  assert.equal(verifyDeviceList(statement, signature, '!!!not base64!!!'), false);
+  assert.equal(verifyDeviceList({ ...statement, devices: undefined }, signature, user.masterSpki), false);
 });
 
 test('device-list delta accepts one add and rejects two changes', () => {

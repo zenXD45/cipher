@@ -81,7 +81,10 @@ export function verifyRoleCert(user, role) {
   return verifyEcdsa(user.masterSpki, canon('cipher-role-v1', user.userId, role, spki), cert);
 }
 
+// Proves the certificate is signed by this user's SSK over this device's keys
+// AND that it binds this user's id, so `true` means the device belongs to `user`.
 export function verifyDeviceCert(user, device) {
+  if (device.userId !== user.userId) return false;
   return verifyEcdsa(
     user.selfSigningSpki,
     canon('cipher-device-v1', device.userId, device.deviceId, device.messageSpki, device.signSpki),
@@ -90,8 +93,12 @@ export function verifyDeviceCert(user, device) {
 }
 
 export function verifyDeviceList(statement, signature, masterSpki) {
-  if (fingerprintSpki(masterSpki) !== statement.masterFingerprint) return false;
-  return verifyEcdsa(masterSpki, deviceListCanonical(statement), signature);
+  try {
+    if (fingerprintSpki(masterSpki) !== statement.masterFingerprint) return false;
+    return verifyEcdsa(masterSpki, deviceListCanonical(statement), signature);
+  } catch {
+    return false;
+  }
 }
 
 // A valid delta is the previous list plus exactly the one expected change at
