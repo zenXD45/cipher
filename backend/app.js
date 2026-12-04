@@ -157,6 +157,30 @@ export function createApp(overrides = {}) {
     legacyHeaders: false,
     skip: () => cfg.isTest && !cfg.testRatelimit
   });
+  const pairStartLimiter = rateLimit({
+    windowMs: 60 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 10,
+    keyGenerator: (req) => String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
+  const pairFetchLimiter = rateLimit({
+    windowMs: 60 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 20,
+    keyGenerator: (req) => String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
+  const certifyLimiter = rateLimit({
+    windowMs: 60 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 10,
+    keyGenerator: (req) => String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
 
   app.use('/api/invites', (_req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -267,6 +291,28 @@ export function createApp(overrides = {}) {
     },
     requireDeviceSignature({ allow: ['pending', 'certified'], mustMatchParam: 'id' }),
     devices.renameDevice
+  );
+  api.post(
+    '/devices/:id/pair',
+    requireAuth,
+    pairStartLimiter,
+    requireDeviceSignature({ allow: ['certified'] }),
+    devices.startPairing
+  );
+  api.get('/devices/:id/pair', requireAuth, pairFetchLimiter, devices.getPairing);
+  api.post(
+    '/devices/:id/pair/join',
+    requireAuth,
+    pairFetchLimiter,
+    requireDeviceSignature({ allow: ['pending'], mustMatchParam: 'id' }),
+    devices.joinPairing
+  );
+  api.post(
+    '/devices/:id/certify',
+    requireAuth,
+    certifyLimiter,
+    requireDeviceSignature({ allow: ['certified'] }),
+    devices.certifyDevice
   );
   api.post('/identity/challenge', requireAuth, identityChallengeLimiter, devices.createBootstrapChallenge);
   api.post('/identity/reauth-challenge', requireAuth, identityChallengeLimiter, devices.createReauthChallenge);

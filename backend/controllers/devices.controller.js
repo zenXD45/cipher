@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { Device } from '../models/Device.js';
+import { Pairing } from '../models/Pairing.js';
 import { User } from '../models/User.js';
 import {
   parseSpki,
@@ -12,9 +13,12 @@ import {
 } from '../utils/deviceCrypto.js';
 import { issueChallenge, consumeChallenge, consumeBootstrapToken } from '../utils/bootstrap.js';
 import { publicIdentity, validateIdentityPayload } from '../utils/identity.js';
+import { currentStatement, storeStatement, assertOneDelta, DeviceListError } from '../utils/deviceLists.js';
+import { profilePeers } from './users.controller.js';
 
 const PENDING_CAP = 3;
 const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
+const PAIR_TTL_MS = 10 * 60 * 1000;
 const DEVICE_ID_RE = /^[0-9a-f]{32}$/;
 
 // NFC-normalize and strip Cf/Cc/bidi controls; cap at 40 code points (the
@@ -38,6 +42,7 @@ function publicDevice(device) {
     signFingerprint: device.signFingerprint,
     certificate: device.certificate || null,
     status: device.status,
+    certifiedBy: device.certifiedBy ?? null,
     certifiedEpoch: device.certifiedEpoch ?? null,
     revokedEpoch: device.revokedEpoch ?? null,
     lastSeenAt: device.lastSeenAt ?? null,
@@ -350,5 +355,211 @@ export async function bootstrapIdentity(req, res) {
     identity: identityDoc,
     device: publicDevice(deviceDoc),
     deviceList: { statement, signature, epoch: statement.epoch }
+  });
+}
+
+// Starts a pairing for a pending device, signed by a certified approver.
+// Replaces any existing pairing for the same target so a retry works; join is
+// bound to the current pairId.
+export async function startPairing(req, res) {
+  const approver = req.device;
+  const target = await Device.findOne({ userId: req.userId, deviceId: req.params.id }).lean();
+  if (!target) return res.status(404).json({ error: 'Device not found' });
+  if (target.deviceId === approver.deviceId) {
+    return res.status(400).json({ error: 'Cannot pair a device with itself' });
+  }
+  if (target.status !== 'pending') return res.status(409).json({ error: 'Device is not pending' });
+  if (target.expiresAt && target.expiresAt.getTime() < Date.now()) {
+    return res.status(409).json({ error: 'Pending device has expired' });
+  }
+
+  const approverEphPub = req.body?.approverEphPub;
+  if (typeof approverEphPub !== 'string') {
+    return res.status(400).json({ error: 'approverEphPub is required' });
+  }
+  try {
+    parseSpki(approverEphPub, 'ecdsa');
+  } catch {
+    return res.status(400).json({ error: 'Invalid approver ephemeral key' });
+  }
+
+  const pairId = crypto.randomBytes(16).toString('hex');
+  const nonce = crypto.randomBytes(32).toString('base64url');
+  const expiresAt = new Date(Date.now() + PAIR_TTL_MS);
+  const pairing = await Pairing.findOneAndUpdate(
+    { userId: req.userId, newDeviceId: target.deviceId },
+    {
+      $set: {
+        pairId,
+        approverDeviceId: approver.deviceId,
+        approverEphPub,
+        nonce,
+        expiresAt,
+        createdAt: new Date()
+      },
+      $unset: { newDeviceEphPub: 1 }
+    },
+    { new: true, upsert: true, setDefaultsOnInsert: true }
+  ).lean();
+
+  res.status(201).json({ pairId, nonce, expiresAt: pairing.expiresAt });
+}
+
+// Reads the active pairing for the caller's pending device. No device
+// signature: both the pending device and the named approver share the owner's
+// session.
+export async function getPairing(req, res) {
+  const target = await Device.findOne({ userId: req.userId, deviceId: req.params.id }).lean();
+  if (!target) return res.status(404).json({ error: 'Device not found' });
+  if (target.status !== 'pending') return res.status(409).json({ error: 'Device is not pending' });
+
+  const pairing = await Pairing.findOne({
+    userId: req.userId,
+    newDeviceId: target.deviceId,
+    expiresAt: { $gt: new Date() }
+  }).lean();
+  if (!pairing) return res.status(404).json({ error: 'No active pairing' });
+
+  res.json({
+    pairId: pairing.pairId,
+    approverDeviceId: pairing.approverDeviceId,
+    approverEphPub: pairing.approverEphPub,
+    newDeviceEphPub: pairing.newDeviceEphPub ?? null,
+    nonce: pairing.nonce,
+    expiresAt: pairing.expiresAt
+  });
+}
+
+// The pending device contributes its ephemeral key. Only that device can join
+// (mustMatchParam binds the signature to `:id`); it may re-join with a new key.
+export async function joinPairing(req, res) {
+  const newDevice = req.device;
+  const body = req.body || {};
+
+  if (typeof body.pairId !== 'string') return res.status(400).json({ error: 'pairId is required' });
+  const pairing = await Pairing.findOne({
+    userId: req.userId,
+    newDeviceId: newDevice.deviceId,
+    pairId: body.pairId,
+    expiresAt: { $gt: new Date() }
+  }).lean();
+  if (!pairing) return res.status(404).json({ error: 'No active pairing' });
+
+  const newDeviceEphPub = body.newDeviceEphPub;
+  if (typeof newDeviceEphPub !== 'string') {
+    return res.status(400).json({ error: 'newDeviceEphPub is required' });
+  }
+  try {
+    parseSpki(newDeviceEphPub, 'ecdsa');
+  } catch {
+    return res.status(400).json({ error: 'Invalid new device ephemeral key' });
+  }
+
+  await Pairing.updateOne({ _id: pairing._id }, { $set: { newDeviceEphPub } });
+  res.json({ ok: true });
+}
+
+// Certifies a pending device: verifies the certificate chain and the MSK-signed
+// one-delta list, then marks the device certified, stores the new list, and
+// keeps the pairing until the bundle ack. Replay fails because the device is no
+// longer pending and the list has already advanced.
+export async function certifyDevice(req, res) {
+  const approver = req.device;
+  const body = req.body || {};
+
+  if (!req.user.identity) return res.status(400).json({ error: 'Account has no identity' });
+
+  const target = await Device.findOne({ userId: req.userId, deviceId: req.params.id }).lean();
+  if (!target) return res.status(404).json({ error: 'Device not found' });
+  if (target.status !== 'pending') return res.status(409).json({ error: 'Device is not pending' });
+
+  if (typeof body.pairId !== 'string') return res.status(400).json({ error: 'pairId is required' });
+  const pairing = await Pairing.findOne({
+    userId: req.userId,
+    newDeviceId: target.deviceId,
+    pairId: body.pairId,
+    expiresAt: { $gt: new Date() }
+  }).lean();
+  if (!pairing) return res.status(404).json({ error: 'No active pairing' });
+  if (pairing.approverDeviceId !== approver.deviceId) {
+    return res.status(403).json({ error: 'Only the named approver may certify this device' });
+  }
+
+  const { certificate, deviceList, statementSignature } = body;
+  if (typeof certificate !== 'string' || certificate.length === 0) {
+    return res.status(400).json({ error: 'A device certificate is required' });
+  }
+  const listError = validateDeviceListPayload(deviceList, statementSignature);
+  if (listError) return res.status(400).json({ error: listError });
+
+  const identity = { userId: req.userId, ...publicIdentity(req.user) };
+  if (!verifyRoleCert(identity, 'self-signing') || !verifyDeviceCert(identity, {
+    userId: req.userId,
+    deviceId: target.deviceId,
+    messageSpki: target.messageSpki,
+    signSpki: target.signSpki,
+    certificate
+  })) {
+    return res.status(400).json({ error: 'Invalid device certificate' });
+  }
+  if (!verifyDeviceList(deviceList, statementSignature, identity.masterSpki)) {
+    return res.status(400).json({ error: 'Invalid device list signature' });
+  }
+
+  try {
+    assertOneDelta(currentStatement(req.user), deviceList, { type: 'add', deviceId: target.deviceId });
+  } catch (err) {
+    if (err instanceof DeviceListError) return res.status(err.status).json({ error: err.message });
+    throw err;
+  }
+
+  const added = deviceList.devices.find((d) => d.deviceId === target.deviceId);
+  if (!added || added.messageFingerprint !== target.messageFingerprint || added.signFingerprint !== target.signFingerprint) {
+    return res.status(400).json({ error: 'Device list does not match the device' });
+  }
+
+  const newEpoch = deviceList.epoch;
+  await Device.updateOne(
+    { _id: target._id },
+    {
+      $set: {
+        certificate,
+        status: 'certified',
+        certifiedBy: approver.deviceId,
+        certifiedEpoch: newEpoch,
+        lastSeenAt: new Date()
+      },
+      $unset: { expiresAt: 1, revokedEpoch: 1 }
+    }
+  );
+  await storeStatement(req.userId, deviceList, statementSignature);
+
+  const certified = await Device.findOne({ _id: target._id }).lean();
+
+  const io = req.app.get('io');
+  if (io) {
+    io.to(`user:${req.userId}`).emit('device:certified', publicDevice(certified));
+    io.to(`device:${target.deviceId}`).emit('device:certified', publicDevice(certified));
+
+    const user = await User.findById(req.userId).lean();
+    const peers = await profilePeers(req.userId);
+    const payload = {
+      id: String(user._id),
+      username: user.username,
+      avatar: user.avatar || '',
+      publicKey: user.activeKey
+        ? { spki: user.activeKey.spki, fingerprint: user.activeKey.fingerprint }
+        : null,
+      identity: publicIdentity(user),
+      deviceList: user.deviceList
+        ? { statement: user.deviceList.statement, signature: user.deviceList.signature, epoch: user.deviceList.epoch }
+        : null
+    };
+    for (const peerId of peers) io.to(`user:${peerId}`).emit('profile:update', payload);
+  }
+
+  res.json({
+    device: publicDevice(certified),
+    deviceList: { statement: deviceList, signature: statementSignature, epoch: newEpoch }
   });
 }
