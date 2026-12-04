@@ -89,9 +89,9 @@ export async function sealMessageV2({ text, senderId, recipientId, senderDevice,
   return { payload: { v: 2, ct, iv: ivB64, alg, keys }, signature, nonce };
 }
 
-// Find and open our copy: a wrapped key only unwraps with the matching device
-// private key, so we try each copy; none unwrapping means we have no copy.
-export async function openMessageV2(message, privateKey) {
+// Open the copy for (myUserId, myDeviceId): the wrapped key only unwraps with
+// that device's private key, so the caller supplies its identity explicitly.
+export async function openMessageV2(message, { myUserId, myDeviceId, privateKey }) {
   const payload = message?.payload;
   if (
     !payload ||
@@ -105,6 +105,14 @@ export async function openMessageV2(message, privateKey) {
   if (!message.senderId || !message.recipientId || !message.senderDeviceId || !message.nonce) {
     return { locked: 'malformed' };
   }
+  if (!myUserId || !myDeviceId) return { locked: 'malformed' };
+
+  const entry = payload.keys.find((k) => k && k.userId === myUserId && k.deviceId === myDeviceId);
+  if (!entry) return { locked: 'missing-copy' };
+  if (typeof entry.wrappedKey !== 'string') return { locked: 'malformed' };
+
+  const wrappedKey = fromB64(entry.wrappedKey);
+  if (wrappedKey.length !== WRAPPED_BYTES) return { locked: 'malformed' };
 
   let key;
   try {
@@ -113,30 +121,24 @@ export async function openMessageV2(message, privateKey) {
     return { locked: 'malformed' };
   }
 
-  const aad = encoder.encode(v2Aad(message.senderId, message.recipientId, message.senderDeviceId, message.nonce));
-  for (const entry of payload.keys) {
-    if (!entry || typeof entry.wrappedKey !== 'string') return { locked: 'malformed' };
-    const wrappedKey = fromB64(entry.wrappedKey);
-    if (wrappedKey.length !== WRAPPED_BYTES) return { locked: 'malformed' };
-
-    let contentKey;
-    try {
-      contentKey = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, key, wrappedKey);
-    } catch {
-      continue; // this copy is not for us
-    }
-    try {
-      const plain = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: fromB64(payload.iv), additionalData: aad },
-        await crypto.subtle.importKey('raw', contentKey, AES_ALG, false, ['decrypt']),
-        fromB64(payload.ct)
-      );
-      return { text: decoder.decode(plain) };
-    } catch {
-      return { locked: 'different-device' };
-    }
+  let contentKey;
+  try {
+    contentKey = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, key, wrappedKey);
+  } catch {
+    return { locked: 'different-device' };
   }
-  return { locked: 'missing-copy' };
+
+  try {
+    const aad = encoder.encode(v2Aad(message.senderId, message.recipientId, message.senderDeviceId, message.nonce));
+    const plain = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: fromB64(payload.iv), additionalData: aad },
+      await crypto.subtle.importKey('raw', contentKey, AES_ALG, false, ['decrypt']),
+      fromB64(payload.ct)
+    );
+    return { text: decoder.decode(plain) };
+  } catch {
+    return { locked: 'different-device' };
+  }
 }
 
 export async function sealLegacySigned({ text, ownSpki, peerSpki, ids, senderDevice, senderEpoch, signPrivateKey }) {

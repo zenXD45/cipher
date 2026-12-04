@@ -121,13 +121,47 @@ test('v2 round-trips on every certified device and locks a missing copy', async 
   assert.equal(message.payload.keys.length, 4);
 
   for (const device of [senderA, senderB, recipA, recipB]) {
-    const opened = await openMessageV2(message, device.messageKeys.privateKey);
+    const opened = await openMessageV2(message, {
+      myUserId: device.userId,
+      myDeviceId: device.deviceId,
+      privateKey: device.messageKeys.privateKey
+    });
     assert.deepEqual(opened, { text: 'hello multi-device' });
   }
 
   const outsider = await makeDevice(SENDER_ID, senderIdentity, 'outsider');
-  const locked = await openMessageV2(message, outsider.messageKeys.privateKey);
+  const locked = await openMessageV2(message, {
+    myUserId: outsider.userId,
+    myDeviceId: outsider.deviceId,
+    privateKey: outsider.messageKeys.privateKey
+  });
   assert.deepEqual(locked, { locked: 'missing-copy' });
+});
+
+test('openMessageV2 reports different-device when the copy key does not match', async () => {
+  const senderIdentity = await makeIdentity(SENDER_ID);
+  const senderA = await makeDevice(SENDER_ID, senderIdentity, 'sender-a');
+  const recipientIdentity = await makeIdentity(RECIPIENT_ID);
+  const recipA = await makeDevice(RECIPIENT_ID, recipientIdentity, 'recip-a');
+  const otherDevice = await makeDevice(RECIPIENT_ID, recipientIdentity, 'other-recip');
+
+  const message = await sealFullV2({
+    senderIdentity,
+    senderDevice: senderA,
+    recipientId: RECIPIENT_ID,
+    devices: [sealDevice(SENDER_ID, senderA), sealDevice(RECIPIENT_ID, recipA)],
+    senderEpoch: 1,
+    recipientEpoch: 1,
+    text: 'key mismatch'
+  });
+
+  // an entry exists for recipA.deviceId, but we present a different private key
+  const wrong = await openMessageV2(message, {
+    myUserId: recipA.userId,
+    myDeviceId: recipA.deviceId,
+    privateKey: otherDevice.messageKeys.privateKey
+  });
+  assert.deepEqual(wrong, { locked: 'different-device' });
 });
 
 test('tampering with iv, ct, alg, v, keysHash or the copy set fails verification', async () => {
