@@ -183,6 +183,7 @@ export function AuthProvider({ children }) {
   const [deviceState, setDeviceStateValue] = useState(null);
   const [authEpoch, setAuthEpoch] = useState(0);
   const [authError, setAuthError] = useState(null);
+  const [bootstrapError, setBootstrapError] = useState(null);
   const [pairingDelivered, setPairingDelivered] = useState(null);
   const [pairingError, setPairingError] = useState(null);
   const [pairingSignal, setPairingSignal] = useState(null);
@@ -199,6 +200,7 @@ export function AuthProvider({ children }) {
 
   const bootstrap = useCallback(async (storedUser, issuedBootstrapToken = null) => {
     const userId = storedUser.id;
+    setBootstrapError(null);
     if (issuedBootstrapToken) rememberBootstrapToken(userId, issuedBootstrapToken);
 
     // 1. Load the v2 slot, or migrate the pre-device RSA pair.
@@ -287,9 +289,12 @@ export function AuthProvider({ children }) {
         challenge = await answerChallenge(ciphertext, state.messageKeys.privateKey);
       } catch {
         forgetBootstrapToken(userId);
-        throw new Error(
-          'This browser does not hold the key this account was created with. Reset your identity from an approved device.'
+        const error = new Error(
+          'This browser does not hold the key this account was created with. Reset your identity to continue.'
         );
+        error.code = 'lost-key';
+        setBootstrapError('lost-key');
+        throw error;
       }
       proof = { challengeId, challenge };
     } else if (token) {
@@ -385,7 +390,13 @@ export function AuthProvider({ children }) {
       try {
         const { user: storedUser } = await api.me();
         if (cancelled) return;
-        await bootstrap(storedUser);
+        try {
+          await bootstrap(storedUser);
+        } catch (err) {
+          // A browser without the legacy key stays signed in only to reach the
+          // reset screen; it never gets the chat.
+          if (err.code !== 'lost-key') throw err;
+        }
         if (cancelled) return;
         setUser(withSettings(storedUser));
       } catch {
@@ -399,6 +410,7 @@ export function AuthProvider({ children }) {
       setUser(null);
       setOwnKeys(null);
       setDeviceStateValue(null);
+      setBootstrapError(null);
       pairingSocket.current?.disconnect();
       pairingSocket.current = null;
       pairingSessions.current.clear();
@@ -428,7 +440,11 @@ export function AuthProvider({ children }) {
       setAuthError(null);
       const data = await api.login(fields);
       setToken(data.token);
-      await bootstrap(data.user, data.bootstrapToken);
+      try {
+        await bootstrap(data.user, data.bootstrapToken);
+      } catch (err) {
+        if (err.code !== 'lost-key') throw err;
+      }
       setUser(withSettings(data.user));
       setReady(true);
     },
@@ -452,6 +468,7 @@ export function AuthProvider({ children }) {
     setUser(null);
     setOwnKeys(null);
     setDeviceStateValue(null);
+    setBootstrapError(null);
   }, [user, closePairing]);
 
   const updateSelf = useCallback((patch) => {
@@ -1010,6 +1027,7 @@ export function AuthProvider({ children }) {
 
     setToken(result.token);
     forgetBootstrapToken(currentUser.id);
+    setBootstrapError(null);
     const next = {
       deviceId: result.device.deviceId,
       status: 'certified',
@@ -1072,6 +1090,7 @@ export function AuthProvider({ children }) {
       ready,
       ownKeys,
       authError,
+      bootstrapError,
       signup,
       login,
       logout,
@@ -1101,6 +1120,7 @@ export function AuthProvider({ children }) {
       ready,
       ownKeys,
       authError,
+      bootstrapError,
       signup,
       login,
       logout,

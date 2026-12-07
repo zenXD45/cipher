@@ -76,7 +76,6 @@ export const api = {
   changePassword: (body) => request('/api/auth/password', { method: 'PUT', body }),
   me: () => request('/api/auth/me'),
   updateSettings: (body) => request('/api/auth/settings', { method: 'PUT', body }),
-  storeKey: (spki) => request('/api/auth/keys', { method: 'PUT', body: { spki } }),
   registerDevice: (body) => request('/api/devices', { method: 'POST', body }),
   devices: () => request('/api/devices'),
   renameDevice: (id, body, device) =>

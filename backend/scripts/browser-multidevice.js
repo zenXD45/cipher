@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -137,12 +137,87 @@ async function signUp(page) {
   await page.click('button[type="submit"]');
 }
 
-async function login(page) {
+async function login(page, username = ALICE) {
   await page.goto(BASE, { waitUntil: 'domcontentloaded' });
   await waitFor(page, () => page.$('input[name="username"]'), 10000, 'login form');
-  await typeSafely(page, 'input[name="username"]', ALICE);
+  await typeSafely(page, 'input[name="username"]', username);
   await typeSafely(page, 'input[name="password"]', PASSWORD);
   await page.click('button[type="submit"]');
+}
+
+// A pre-upgrade account: no identity, an activeKey mirror, and no bootstrap
+// token (the signup token is discarded and unset). The matching RSA private key
+// is injected into the browser only for the migration case.
+async function seedLegacyAccount(label) {
+  const username = `${label}${suffix}`;
+  const res = await fetch(`${BASE}/api/auth/signup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password: PASSWORD })
+  });
+  if (!res.ok) throw new Error(`legacy signup failed (${res.status})`);
+  const data = await res.json();
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const keys = {
+    publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64')
+  };
+  const legacyFingerprint = await fingerprint(keys.publicKey);
+
+  await mongoose.connect(DB_URL, { serverSelectionTimeoutMS: 4000 });
+  await User.updateOne(
+    { _id: data.user.id },
+    {
+      $set: {
+        activeKey: { spki: keys.publicKey, fingerprint: legacyFingerprint, updatedAt: new Date() }
+      },
+      $unset: { bootstrap: 1 }
+    }
+  );
+  await mongoose.disconnect();
+  return { username, userId: data.user.id, keys, fingerprint: legacyFingerprint };
+}
+
+async function serverState(userId) {
+  await mongoose.connect(DB_URL, { serverSelectionTimeoutMS: 4000 });
+  const user = await User.findById(userId).lean();
+  const devices = await Device.find({ userId }).lean();
+  await mongoose.disconnect();
+  return {
+    hasIdentity: Boolean(user?.identity),
+    activeKeyFingerprint: user?.activeKey?.fingerprint ?? null,
+    devices: devices.map((device) => ({
+      status: device.status,
+      messageFingerprint: device.messageFingerprint
+    }))
+  };
+}
+
+async function seedLegacyBrowserKey(page, userId, keys) {
+  await page.evaluate(
+    async ({ userId, keys }) => {
+      await new Promise((resolve, reject) => {
+        const req = indexedDB.open('cipher-keys', 2);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains('keys')) {
+            req.result.createObjectStore('keys');
+          }
+        };
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction('keys', 'readwrite');
+          tx.objectStore('keys').put(keys, `keyPair:${userId}`);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+      });
+    },
+    { userId, keys }
+  );
 }
 
 async function openConversation(page, peerName) {
@@ -351,6 +426,93 @@ async function run(browser) {
   await pageA.setViewport({ width: 1280, height: 900 });
   pageA.on('pageerror', (err) => console.log('[device error]', err.message));
 
+  step = 'a legacy account with its old key migrates';
+  const legacyMigrate = await seedLegacyAccount('legacym');
+  const ctxC = await browser.createBrowserContext();
+  const pageC = await ctxC.newPage();
+  await pageC.setViewport({ width: 1280, height: 900 });
+  pageC.on('pageerror', (err) => console.log('[legacy error]', err.message));
+  await pageC.goto(BASE, { waitUntil: 'domcontentloaded' });
+  await waitFor(pageC, () => pageC.$('input[name="username"]'), 10000, 'legacy login form');
+  await seedLegacyBrowserKey(pageC, legacyMigrate.userId, legacyMigrate.keys);
+  await login(pageC, legacyMigrate.username);
+  await waitFor(pageC, () => pageC.$('.sidebar .wordmark'), 25000, 'legacy migrated chat');
+  check('a legacy account with its old key reaches the chat', Boolean(await pageC.$('.sidebar .wordmark')));
+  check('a migrated legacy account never sees the removed-device screen', !(await pageC.$('.device-blocked')));
+  const migrated = await serverState(legacyMigrate.userId);
+  check('a legacy account migrates to an identity', migrated.hasIdentity);
+  check(
+    'migration keeps the original legacy key',
+    migrated.activeKeyFingerprint === legacyMigrate.fingerprint
+  );
+  const migratedDevice = migrated.devices.find((device) => device.status === 'certified');
+  check(
+    'migration certifies the original key as the first device',
+    migratedDevice?.messageFingerprint === legacyMigrate.fingerprint
+  );
+  await ctxC.close();
+
+  step = 'a fresh browser without the legacy key offers reset';
+  const legacyLost = await seedLegacyAccount('legacyx');
+  const ctxD = await browser.createBrowserContext();
+  const pageD = await ctxD.newPage();
+  await pageD.setViewport({ width: 1280, height: 900 });
+  pageD.on('pageerror', (err) => console.log('[lost-key error]', err.message));
+  await pageD.goto(BASE, { waitUntil: 'domcontentloaded' });
+  await waitFor(pageD, () => pageD.$('input[name="username"]'), 10000, 'lost-key login form');
+  await login(pageD, legacyLost.username);
+  const blockedText = await waitFor(
+    pageD,
+    async () => {
+      const text = await pageD.evaluate(
+        () => document.querySelector('.device-blocked')?.innerText || ''
+      );
+      return text.includes('Reset identity') ? text : null;
+    },
+    25000,
+    'lost-key reset screen'
+  );
+  check('a fresh browser without the old key cannot bootstrap', Boolean(blockedText));
+  check(
+    'the lost-key screen warns that contacts must re-verify',
+    /contacts must re-verify/i.test(blockedText),
+    blockedText
+  );
+  check('the lost-key screen never renders the chat', !(await pageD.$('.sidebar .wordmark')));
+  const failed = await serverState(legacyLost.userId);
+  check('a failed bootstrap leaves no identity behind', !failed.hasIdentity);
+  check(
+    'a failed bootstrap never replaces the legacy key',
+    failed.activeKeyFingerprint === legacyLost.fingerprint
+  );
+  check(
+    'a failed bootstrap leaves the new device pending',
+    failed.devices.some((device) => device.status === 'pending')
+  );
+
+  step = 'the lost-key screen completes the reset';
+  await pageD.evaluate(() => {
+    [...document.querySelectorAll('.device-blocked button')]
+      .find((button) => button.textContent.trim() === 'Reset identity')
+      ?.click();
+  });
+  await waitFor(pageD, () => pageD.$('#reset-title'), 5000, 'reset dialog from the lost-key screen');
+  await typeSafely(pageD, 'input[name="resetPassword"]', PASSWORD);
+  await typeSafely(pageD, 'input[name="confirmUsername"]', legacyLost.username);
+  await pageD.click('.reset-confirm');
+  await waitFor(pageD, () => pageD.$('.sidebar .wordmark'), 25000, 'chat after the reset');
+  check(
+    'reset from the lost-key screen certifies this browser',
+    Boolean(await pageD.$('.sidebar .wordmark'))
+  );
+  const resetState = await serverState(legacyLost.userId);
+  check('reset from the lost-key screen stores a new identity', resetState.hasIdentity);
+  check(
+    'reset from the lost-key screen retires the legacy key',
+    resetState.activeKeyFingerprint !== legacyLost.fingerprint
+  );
+  await ctxD.close();
+
   step = 'sign up the first device';
   await signUp(pageA);
   await waitFor(pageA, () => pageA.$('.sidebar .wordmark'), 20000, 'first device sidebar');
@@ -380,7 +542,9 @@ async function run(browser) {
   );
 
   step = 'approve the new device from the first device';
-  await pageA.click('[data-testid="add-device-button"]');
+  await pageA.click('button[aria-label="Settings"]');
+  await waitFor(pageA, () => pageA.$('.devices-panel'), 5000, 'devices panel');
+  await pageA.click('.add-device');
   await waitFor(pageA, () => pageA.$('[role="dialog"]'), 5000, 'pairing dialog');
   await waitFor(
     pageA,
@@ -446,8 +610,10 @@ async function run(browser) {
       'pairing dialog closed'
     );
   }
-  await pageA.click('button[aria-label="Settings"]');
-  await waitFor(pageA, () => pageA.$('.devices-panel'), 5000, 'devices panel');
+  if (!(await pageA.$('.devices-panel'))) {
+    await pageA.click('button[aria-label="Settings"]');
+    await waitFor(pageA, () => pageA.$('.devices-panel'), 5000, 'devices panel');
+  }
   const deviceRows = await waitFor(
     pageA,
     async () => {
@@ -489,6 +655,25 @@ async function run(browser) {
     'revoked device row'
   );
   check('revoking a device shows it as revoked', true);
+
+  step = 'a revoked device is shut out of the chat';
+  const removedText = await waitFor(
+    pageB,
+    async () => {
+      const text = await pageB.evaluate(
+        () => document.querySelector('.device-blocked')?.innerText || ''
+      );
+      return /this device was removed/i.test(text) ? text : null;
+    },
+    15000,
+    'revoked device screen'
+  );
+  check('a revoked device sees the removed message', Boolean(removedText));
+  check('a revoked device never sees the chat', !(await pageB.$('.sidebar .wordmark')));
+  check(
+    'the removed screen offers sign-in and reset',
+    /sign in again/i.test(removedText) && /reset identity/i.test(removedText)
+  );
 
   step = 'reset identity dialog';
   await pageA.evaluate(() => {
