@@ -18,6 +18,7 @@ import {
   decideListUpdate,
   listStatementHash,
   markPeerIdentitySeen,
+  missingPeerDeviceIds,
   peerIdentitySeen,
   verifiedPeerDevices,
   verifyPeerProfile
@@ -679,6 +680,22 @@ export function ChatProvider({ children }) {
     }
   }, [peer, messages, rememberDeviceKeys, threadFor]);
 
+  // Refetch the peer profile after a list change, re-run the pin decision, and
+  // rebuild the certified-device key cache. Used before sealing when a new
+  // device has no cached SPKI, and once on a 409.
+  const refreshPeerTrust = useCallback(
+    async (peerId) => {
+      const { user: freshProfile } = await api.getUser(peerId);
+      const trust = await resolvePeerTrust(freshProfile);
+      await rememberProfileDevices(freshProfile, trust.deviceList);
+      installTrust(freshProfile, trust);
+      if (trust.blocked) throw new Error(TRUST_BLOCK_MESSAGES[trust.blocked] ?? 'Sending is blocked');
+      if (!trust.pin) throw new Error('This contact’s device list is not available');
+      return trust.pin;
+    },
+    [installTrust, rememberProfileDevices, resolvePeerTrust]
+  );
+
   const sendV2 = useCallback(
     async (text, activePeer) => {
       const build = async (state, pin) => {
@@ -758,6 +775,17 @@ export function ChatProvider({ children }) {
 
       let state = deviceStateRef.current;
       let pin = peerPinRef.current;
+
+      // profile:update carries the signed list but not device SPKIs. If the
+      // pinned list already has a certified device with no cached key (a peer
+      // just added one), refresh before sealing; a pre-POST throw would never
+      // reach the 409 retry below.
+      const missing = missingPeerDeviceIds(
+        pin?.deviceList?.statement,
+        peerDeviceKeysRef.current.keys()
+      );
+      if (missing.length) pin = await refreshPeerTrust(activePeer.id);
+
       let body = await build(state, pin);
       try {
         return await api.sendMessage(activePeer.id, body);
@@ -765,13 +793,7 @@ export function ChatProvider({ children }) {
         if (err.status !== 409) throw err;
 
         state = (await loadOwnDevices()) ?? deviceStateRef.current;
-        const { user: freshProfile } = await api.getUser(activePeer.id);
-        const trust = await resolvePeerTrust(freshProfile);
-        await rememberProfileDevices(freshProfile, trust.deviceList);
-        installTrust(freshProfile, trust);
-        if (trust.blocked) throw new Error(TRUST_BLOCK_MESSAGES[trust.blocked] ?? 'Sending is blocked');
-        if (!trust.pin) throw new Error('This contact’s device list is not available');
-        pin = trust.pin;
+        pin = await refreshPeerTrust(activePeer.id);
 
         body = await build(state, pin);
         try {
@@ -784,7 +806,7 @@ export function ChatProvider({ children }) {
         }
       }
     },
-    [installTrust, loadOwnDevices, rememberProfileDevices, resolvePeerTrust]
+    [loadOwnDevices, refreshPeerTrust]
   );
 
   const send = useCallback(

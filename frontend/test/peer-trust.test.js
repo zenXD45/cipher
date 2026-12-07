@@ -13,6 +13,7 @@ import {
   decideListUpdate,
   listStatementHash,
   markPeerIdentitySeen,
+  missingPeerDeviceIds,
   peerIdentitySeen,
   verifiedPeerDevices,
   verifyPeerProfile
@@ -297,6 +298,48 @@ test('verifiedPeerDevices accepts only SPKIs that match the signed list', async 
 
   const unlisted = await verifiedPeerDevices([{ ...row, deviceId: 'device-b' }], signedList);
   assert.equal(unlisted.length, 0);
+});
+
+test('a stale peer key cache is detected and refilled from verified profile devices', async () => {
+  const first = await generateDeviceKeys();
+  const second = await generateDeviceKeys();
+  const makeRow = async (deviceId, keys) => ({
+    deviceId,
+    messageSpki: keys.messageKeys.publicKey,
+    messageFingerprint: await fingerprint(keys.messageKeys.publicKey),
+    signSpki: keys.signKeys.publicKey,
+    signFingerprint: await fingerprint(keys.signKeys.publicKey),
+    certificate: `cert-${deviceId}`,
+    status: 'certified',
+    certifiedEpoch: 2
+  });
+  const rowA = await makeRow('device-a', first);
+  const rowB = await makeRow('device-b', second);
+  const signedList = {
+    v: 1,
+    userId: PEER_ID,
+    epoch: 2,
+    masterFingerprint: MASTER_FP,
+    devices: [rowA, rowB].map(({ deviceId, messageFingerprint, signFingerprint }) => ({
+      deviceId,
+      messageFingerprint,
+      signFingerprint,
+      status: 'certified',
+      certifiedEpoch: 2
+    }))
+  };
+
+  assert.deepEqual(missingPeerDeviceIds(signedList, new Set(['device-a'])), ['device-b']);
+
+  // The send path refetches profile.devices, filters them through the signed
+  // list, and only then considers the new device addressable.
+  const verified = await verifiedPeerDevices([rowA, rowB], signedList);
+  assert.deepEqual(
+    verified.map((row) => row.deviceId).sort(),
+    ['device-a', 'device-b']
+  );
+  const cacheAfterRefresh = new Set(verified.map((row) => row.deviceId));
+  assert.deepEqual(missingPeerDeviceIds(signedList, cacheAfterRefresh), []);
 });
 
 test('a changed master fingerprint blocks until the user accepts it', async () => {

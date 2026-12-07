@@ -67,6 +67,21 @@ export function decideListUpdate({ isOwn = false, pinned, next, userInitiated = 
   };
 }
 
+// Certified device IDs from the pinned statement that have no cached message
+// key yet. A non-empty result means the caller must refresh the peer profile
+// before sealing, otherwise a newly added device cannot be addressed.
+export function missingPeerDeviceIds(statement, cachedDeviceIds) {
+  const cached = cachedDeviceIds instanceof Set ? cachedDeviceIds : new Set(cachedDeviceIds ?? []);
+  return (statement?.devices ?? [])
+    .filter(
+      (entry) =>
+        entry?.status === 'certified' &&
+        typeof entry.deviceId === 'string' &&
+        !cached.has(entry.deviceId)
+    )
+    .map((entry) => entry.deviceId);
+}
+
 // The server's public device rows are unsigned. Accept one only when the
 // pinned signed list has a certified entry for the same deviceId and both SPKIs
 // hash to that entry's signed fingerprints. Pending, revoked and unlisted
