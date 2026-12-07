@@ -132,28 +132,35 @@ function messageVerifyPin(pin) {
   };
 }
 
-async function buildSenderChain(state, userId) {  if (!state?.deviceId || !state?.messageKeys?.publicKey || !state?.signKeys?.publicKey) {
+async function buildSenderChain(state, userId) {
+  if (!state?.deviceId || !state?.messageKeys?.publicKey || !state?.signKeys?.publicKey) {
     throw new Error('This device is not ready to send yet');
   }
   if (!state?.deviceCertificate) {
     throw new Error('This device is missing its certificate; reload the conversation');
   }
-  const identity = state.identityKeys;
-  if (!identity?.master?.privateKey || !identity?.selfSigning?.privateKey) {
-    throw new Error('This device does not hold the account identity');
+  const identity = state.identityKeys ?? state.identityPublic;
+  if (!identity?.master?.publicKey || !identity?.selfSigning?.publicKey) {
+    throw new Error('This device has no verified account identity; reload the conversation');
   }
+  // A certified device that never received the bundle uses the public role
+  // certificate verified at load instead of minting a new one.
+  const selfSigningCert = state.identityKeys?.selfSigning?.privateKey
+    ? await buildRoleCert(
+        'self-signing',
+        identity.selfSigning.publicKey,
+        state.identityKeys.master.privateKey,
+        userId
+      )
+    : identity.selfSigningCert;
+  if (!selfSigningCert) throw new Error('This device has no verified account identity; reload the conversation');
   return {
     deviceId: state.deviceId,
     messageSpki: state.messageKeys.publicKey,
     signSpki: state.signKeys.publicKey,
     certificate: state.deviceCertificate,
     selfSigningSpki: identity.selfSigning.publicKey,
-    selfSigningCert: await buildRoleCert(
-      'self-signing',
-      identity.selfSigning.publicKey,
-      identity.master.privateKey,
-      userId
-    ),
+    selfSigningCert,
     masterFingerprint: await fingerprint(identity.master.publicKey)
   };
 }
@@ -230,7 +237,7 @@ export function ChatProvider({ children }) {
 
   const threadFor = useCallback((peerId, before, limit) => {
     const state = deviceStateRef.current;
-    if (state?.identityKeys && state?.deviceId && state?.signKeys?.privateKey) {
+    if (state?.deviceId && state?.signKeys?.privateKey) {
       return api.threadSigned(peerId, before, limit, {
         deviceId: state.deviceId,
         signPrivateKey: state.signKeys.privateKey
@@ -248,7 +255,8 @@ export function ChatProvider({ children }) {
 
     const data = await api.devices();
     const list = data.deviceList ?? null;
-    const masterSpki = state.identityKeys?.master?.publicKey;
+    const masterSpki =
+      state.identityKeys?.master?.publicKey ?? state.identityPublic?.master?.publicKey;
 
     if (list && masterSpki) {
       const verified = await verifyDeviceList(list.statement, list.signature, masterSpki);
@@ -534,7 +542,9 @@ export function ChatProvider({ children }) {
             row &&
             (await verifyVerificationRow(row, trust.pin, {
               userId: userRef.current?.id,
-              uskSpki: state?.identityKeys?.userSigning?.publicKey,
+              uskSpki:
+                state?.identityKeys?.userSigning?.publicKey ??
+                state?.identityPublic?.userSigning?.publicKey,
               certifiedSigners: signers
             }))
           ) {
@@ -750,10 +760,11 @@ export function ChatProvider({ children }) {
         if (ownListBlockedRef.current) {
           throw new Error('Your device list could not be verified; reload the conversation');
         }
-        if (!state?.identityKeys?.master?.publicKey) throw new Error('Your identity is not ready');
+        const ownIdentity = state?.identityKeys ?? state?.identityPublic;
+        if (!ownIdentity?.master?.publicKey) throw new Error('Your identity is not ready');
         const ownList = state.deviceList;
         if (!ownList?.statement) throw new Error('Your device list is not ready; reload the conversation');
-        if (!(await verifyDeviceList(ownList.statement, ownList.signature, state.identityKeys.master.publicKey))) {
+        if (!(await verifyDeviceList(ownList.statement, ownList.signature, ownIdentity.master.publicKey))) {
           ownListBlockedRef.current = true;
           setDeviceListError('The server device list does not verify');
           throw new Error('Your device list could not be verified; reload the conversation');
@@ -870,7 +881,7 @@ export function ChatProvider({ children }) {
           legacySupported: Boolean(activePeer.publicKey)
         },
         {
-          identity: state.identityKeys,
+          identity: state.identityKeys ?? state.identityPublic,
           legacySupported: Boolean(state.messageKeys?.publicKey)
         }
       );
@@ -977,13 +988,14 @@ export function ChatProvider({ children }) {
 
         const pin = peerPinRef.current;
         let verifyPin = messageVerifyPin(pin);
+        const ownIdentity = state.identityKeys ?? state.identityPublic;
         if (ownSender) {
-          if (!state.identityKeys?.master?.publicKey || !state.deviceList?.statement) {
+          if (!ownIdentity?.master?.publicKey || !state.deviceList?.statement) {
             return { text: opened.text, state: 'quarantine' };
           }
           verifyPin = {
-            masterSpki: state.identityKeys.master.publicKey,
-            masterFingerprint: await fingerprint(state.identityKeys.master.publicKey),
+            masterSpki: ownIdentity.master.publicKey,
+            masterFingerprint: await fingerprint(ownIdentity.master.publicKey),
             deviceList: state.deviceList.statement
           };
         }
@@ -1025,10 +1037,11 @@ export function ChatProvider({ children }) {
       const pin = peerPinRef.current;
       let senderIdentity = pin;
       if (ownSender) {
-        senderIdentity = state.identityKeys?.master?.publicKey
+        const ownIdentity = state.identityKeys ?? state.identityPublic;
+        senderIdentity = ownIdentity?.master?.publicKey
           ? {
-              masterSpki: state.identityKeys.master.publicKey,
-              masterFingerprint: await fingerprint(state.identityKeys.master.publicKey)
+              masterSpki: ownIdentity.master.publicKey,
+              masterFingerprint: await fingerprint(ownIdentity.master.publicKey)
             }
           : null;
       }
@@ -1088,8 +1101,10 @@ export function ChatProvider({ children }) {
 
     async function applyVerifications() {
       const state = deviceStateRef.current;
-      const masterSpki = state?.identityKeys?.master?.publicKey;
-      const uskSpki = state?.identityKeys?.userSigning?.publicKey;
+      const masterSpki =
+        state?.identityKeys?.master?.publicKey ?? state?.identityPublic?.master?.publicKey;
+      const uskSpki =
+        state?.identityKeys?.userSigning?.publicKey ?? state?.identityPublic?.userSigning?.publicKey;
       const list = state?.deviceList;
       if (!masterSpki || !uskSpki || !list?.statement) return;
       if (!(await verifyDeviceList(list.statement, list.signature, masterSpki))) return;

@@ -374,4 +374,40 @@ describe('device revocation', () => {
     assert.equal(await PushSubscription.countDocuments({ userId, deviceId: second.device.deviceId }), 0);
     assert.equal(await PushSubscription.countDocuments({ userId, deviceId: approver.device.deviceId }), 1);
   });
+
+  test('revoking the activeKey device drops pre-migration unscoped push rows', async () => {
+    const { reg, userId, identityResult, approver } = await bootstrapUser(`pushlegacy${uniq()}`);
+    const second = await addCertifiedDevice(userId, identityResult, [approver], 'Second', 2);
+
+    await User.updateOne(
+      { _id: userId },
+      { $set: { activeKey: { spki: approver.device.messageSpki, fingerprint: approver.device.messageFingerprint } } }
+    );
+    await PushSubscription.create([
+      { userId, endpoint: 'https://a.example/legacy-1', keys: { p256dh: 'p', auth: 'a' } },
+      { userId, endpoint: 'https://a.example/legacy-2', keys: { p256dh: 'p', auth: 'a' } },
+      { userId, deviceId: second.device.deviceId, endpoint: 'https://a.example/second', keys: { p256dh: 'p', auth: 'a' } }
+    ]);
+
+    const { statement, signature } = makeDeviceList(
+      userId,
+      identityResult,
+      [revokedEntry(approver), second],
+      3
+    );
+    const res = await doRevoke({
+      token: reg.token,
+      approver: second,
+      targetId: approver.device.deviceId,
+      body: { deviceList: statement, statementSignature: signature }
+    });
+    assert.equal(res.status, 200);
+
+    assert.equal(
+      await PushSubscription.countDocuments({ userId, deviceId: { $exists: false } }),
+      0
+    );
+    assert.equal(await PushSubscription.countDocuments({ userId }), 1);
+    assert.ok(await PushSubscription.exists({ userId, deviceId: second.device.deviceId }));
+  });
 });

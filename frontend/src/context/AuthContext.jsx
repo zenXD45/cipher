@@ -17,12 +17,14 @@ import {
 } from '../lib/deviceCrypto.js';
 import {
   createEcdhPair,
+  assertPairingTargetBinding,
   decryptIdentityBundle,
   deriveEcdhSecret,
   encryptIdentityBundle,
   pairingCode,
   signKeyAck
 } from '../lib/pairing.js';
+import { decideListUpdate, listStatementHash } from '../lib/peerTrust.js';
 import { signSocketHandshake } from '../lib/requestSigning.js';
 
 const AuthContext = createContext(null);
@@ -150,6 +152,41 @@ async function assertStoredIdentity(userId, keys, stored) {
   if (!selfOk || !userOk) throw new Error('The server identity certificates do not verify');
 }
 
+// A certified device that lost the identity bundle still holds only its own
+// device keys. Accept the server's public identity only after its fingerprints
+// and both role certificates chain from the MSK it names.
+async function verifyPublicIdentity(userId, stored) {
+  if (!stored?.masterSpki || !stored?.selfSigningSpki || !stored?.userSigningSpki) {
+    throw new Error('The server has no identity for this account');
+  }
+  if (
+    (await fingerprint(stored.masterSpki)) !== stored.masterFingerprint ||
+    (await fingerprint(stored.selfSigningSpki)) !== stored.selfSigningFingerprint ||
+    (await fingerprint(stored.userSigningSpki)) !== stored.userSigningFingerprint
+  ) {
+    throw new Error('The server identity does not match this account');
+  }
+  const selfOk = await verifyCanonical(
+    stored.masterSpki,
+    canon('cipher-role-v1', userId, 'self-signing', stored.selfSigningSpki),
+    stored.selfSigningCert
+  );
+  const userOk = await verifyCanonical(
+    stored.masterSpki,
+    canon('cipher-role-v1', userId, 'user-signing', stored.userSigningSpki),
+    stored.userSigningCert
+  );
+  if (!selfOk || !userOk) throw new Error('The server identity certificates do not verify');
+  return {
+    master: { publicKey: stored.masterSpki },
+    selfSigning: { publicKey: stored.selfSigningSpki },
+    userSigning: { publicKey: stored.userSigningSpki },
+    selfSigningCert: stored.selfSigningCert,
+    userSigningCert: stored.userSigningCert,
+    masterFingerprint: stored.masterFingerprint
+  };
+}
+
 function withSettings(storedUser) {
   return {
     ...storedUser,
@@ -210,14 +247,14 @@ export function AuthProvider({ children }) {
       state = legacy ? keyStore.migrateLegacyKeys(legacy) : blankState();
     }
 
-    // 2. Ensure device keys (reusing the legacy RSA key) and identity keys.
+    // 2. Ensure device keys (reusing the legacy RSA key). Identity keys are
+    // generated only on the first-run bootstrap path: a pending device never
+    // invents an identity, so one certified without the bundle stays honest
+    // about not holding it.
     if (!state.messageKeys?.privateKey || !state.signKeys?.privateKey) {
       const generated = await generateDeviceKeys();
       if (!state.messageKeys?.privateKey) state.messageKeys = generated.messageKeys;
       if (!state.signKeys?.privateKey) state.signKeys = generated.signKeys;
-    }
-    if (!state.identityKeys?.master?.privateKey) {
-      state.identityKeys = await generateIdentityKeys();
     }
 
     // Persist before the first request so a lost response cannot lose keys.
@@ -254,15 +291,44 @@ export function AuthProvider({ children }) {
 
     const { user: profile } = await api.getUser(userId);
 
-    // An already-certified browser must still hold the identity root it claims.
+    // A certified browser either holds the identity root it claims, or (bundle
+    // lost) verifies the public identity and its stored device certificate.
     if (device.status === 'certified') {
-      await assertStoredIdentity(userId, state.identityKeys, profile.identity);
       const storedList = profile.deviceList ?? state.deviceList;
-      if (
-        storedList &&
-        !(await verifyDeviceList(storedList.statement, storedList.signature, state.identityKeys.master.publicKey))
-      ) {
-        throw new Error('The server device list does not verify');
+      if (state.identityKeys?.master?.publicKey) {
+        await assertStoredIdentity(userId, state.identityKeys, profile.identity);
+        if (
+          storedList &&
+          !(await verifyDeviceList(storedList.statement, storedList.signature, state.identityKeys.master.publicKey))
+        ) {
+          throw new Error('The server device list does not verify');
+        }
+      } else {
+        if (!storedList?.statement) throw new Error('This account has no signed device list');
+        const identityPublic = await verifyPublicIdentity(userId, profile.identity);
+        if (!(await verifyDeviceList(storedList.statement, storedList.signature, identityPublic.master.publicKey))) {
+          throw new Error('The server device list does not verify');
+        }
+        const mine = storedList.statement.devices.find((d) => d.deviceId === state.deviceId);
+        if (
+          !mine ||
+          mine.status !== 'certified' ||
+          mine.messageFingerprint !== (await fingerprint(state.messageKeys.publicKey)) ||
+          mine.signFingerprint !== (await fingerprint(state.signKeys.publicKey))
+        ) {
+          throw new Error('The signed device list does not include this device');
+        }
+        if (
+          !state.deviceCertificate ||
+          !(await verifyCanonical(
+            identityPublic.selfSigning.publicKey,
+            canon('cipher-device-v1', userId, state.deviceId, state.messageKeys.publicKey, state.signKeys.publicKey),
+            state.deviceCertificate
+          ))
+        ) {
+          throw new Error('The device certificate does not verify');
+        }
+        state = { ...state, identityKeys: null, identityPublic };
       }
       forgetBootstrapToken(userId);
       state = {
@@ -303,6 +369,9 @@ export function AuthProvider({ children }) {
       throw new Error('Sign in again to finish setting up this account');
     }
 
+    if (!state.identityKeys?.master?.privateKey) {
+      state.identityKeys = await generateIdentityKeys();
+    }
     const identity = await buildIdentityPayload(userId, state.identityKeys);
     const certificate = await buildDeviceCert(
       {
@@ -687,6 +756,11 @@ export function AuthProvider({ children }) {
     if (!state?.deviceId || state.status !== 'certified') {
       throw new Error('Only an approved device can add another device');
     }
+    if (!state.identityKeys?.master?.privateKey || !state.identityKeys?.selfSigning?.privateKey) {
+      throw new Error(
+        'This device is missing the account identity keys, so it cannot approve another device. Sign in on a device that has them, or reset the identity.'
+      );
+    }
     const ephemeral = await createEcdhPair();
     const result = await api.startPairing(
       newDeviceId,
@@ -841,8 +915,15 @@ export function AuthProvider({ children }) {
   const certifyDevice = useCallback(async ({ newDeviceId, pairId }) => {
     const state = deviceStateRef.current;
     const currentUser = userRef.current;
-    if (!state?.identityKeys || state.status !== 'certified' || !currentUser?.id) {
-      throw new Error('Only an approved device can certify another device');
+    if (
+      !state?.identityKeys?.master?.privateKey ||
+      !state?.identityKeys?.selfSigning?.privateKey ||
+      state.status !== 'certified' ||
+      !currentUser?.id
+    ) {
+      throw new Error(
+        'This device is missing the account identity keys, so it cannot approve another device. Sign in on a device that has them, or reset the identity.'
+      );
     }
     const session = pairingSessions.current.get(pairId);
     if (!session) throw new Error('This pairing has expired; start again');
@@ -859,6 +940,15 @@ export function AuthProvider({ children }) {
     const { devices } = await api.devices();
     const target = devices.find((d) => d.deviceId === newDeviceId);
     if (!target || target.status !== 'pending') throw new Error('That device is no longer waiting');
+    // The user approved the code for these exact keys; a server-side key swap
+    // after the code was shown must abort before any certificate is built.
+    await assertPairingTargetBinding({
+      session,
+      targetMessageSpki: target.messageSpki,
+      targetSignSpki: target.signSpki,
+      approverMessageSpki: state.messageKeys.publicKey,
+      approverSignSpki: state.signKeys.publicKey
+    });
 
     const previous = state.deviceList.statement;
     const epoch = previous.epoch + 1;
@@ -915,7 +1005,12 @@ export function AuthProvider({ children }) {
     async ({ newDeviceId, pairId }) => {
       const state = deviceStateRef.current;
       const currentUser = userRef.current;
-      if (!state?.identityKeys || !currentUser?.id) throw new Error('You are signed out');
+      if (!state?.identityKeys?.master?.privateKey) {
+        throw new Error(
+          'This device is missing the account identity keys, so it cannot send the identity bundle. Sign in on a device that has them, or reset the identity.'
+        );
+      }
+      if (!currentUser?.id) throw new Error('You are signed out');
       const session = pairingSessions.current.get(pairId);
       if (!session?.secret) throw new Error('This pairing has expired; start again');
       if (!session.certified) throw new Error('Approve this device before sending the keys');
@@ -1054,14 +1149,36 @@ export function AuthProvider({ children }) {
     const data = await api.devices();
     const mine = data.devices.find((d) => d.deviceId === deviceState.deviceId);
     const list = data.deviceList ?? deviceState.deviceList;
+    const masterSpki =
+      deviceState.identityKeys?.master?.publicKey ?? deviceState.identityPublic?.master?.publicKey;
     // A certified reload must verify the MSK-signed list before it can replace
     // the trusted slot; an unverified list is refused, never persisted.
     if (
       list &&
-      deviceState.identityKeys?.master?.publicKey &&
-      !(await verifyDeviceList(list.statement, list.signature, deviceState.identityKeys.master.publicKey))
+      masterSpki &&
+      !(await verifyDeviceList(list.statement, list.signature, masterSpki))
     ) {
       throw new Error('The server device list does not verify');
+    }
+    if (list?.statement && deviceState.deviceList?.statement) {
+      const decision = decideListUpdate({
+        isOwn: true,
+        userInitiated: true,
+        pinned: {
+          epoch: deviceState.deviceList.statement.epoch,
+          masterFingerprint: deviceState.deviceList.statement.masterFingerprint,
+          statement: deviceState.deviceList.statement,
+          statementHash: await listStatementHash(deviceState.deviceList.statement)
+        },
+        next: {
+          statement: list.statement,
+          epoch: list.statement.epoch,
+          statementHash: await listStatementHash(list.statement)
+        }
+      });
+      if (decision.action === 'block') {
+        throw new Error(`Your own device list changed unexpectedly (${decision.reason}). Reload before sending.`);
+      }
     }
     const next = {
       ...deviceState,
@@ -1100,6 +1217,7 @@ export function AuthProvider({ children }) {
       deviceId: deviceState?.deviceId ?? null,
       authEpoch,
       identityKeys: deviceState?.identityKeys ?? null,
+      identityPublic: deviceState?.identityPublic ?? null,
       refreshDeviceState,
       setDeviceState: updateDeviceState,
       resetIdentity,

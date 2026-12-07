@@ -282,6 +282,7 @@ describe('contact verification signatures', () => {
     }
 
     const aliceList = await request(app).get('/api/verifications').set(auth(alice.reg.token));
+    assert.equal(aliceList.headers['cache-control'], 'no-store');
     assert.equal(aliceList.status, 200);
     const alicePeers = new Set(aliceList.body.verifications.map((row) => row.peerId));
     assert.deepEqual(alicePeers, new Set([peerC.userId, peerD.userId]));

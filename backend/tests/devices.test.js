@@ -119,6 +119,7 @@ describe('devices and identity bootstrap', () => {
       assert.equal(list.body.devices.length, 1);
       assert.equal(list.body.devices[0].deviceId, res.body.device.deviceId);
       assert.equal(list.body.deviceList, null);
+      assert.equal(list.headers['cache-control'], 'no-store');
     });
 
     test('rejects a wrong key type', async () => {
@@ -145,6 +146,16 @@ describe('devices and identity bootstrap', () => {
         .set(auth(reg.token))
         .send({ name: '   ', messageSpki: spki(genRsa().publicKey), signSpki: spki(genEc().publicKey) });
       assert.equal(empty.status, 400);
+
+      const emoji = '🐶'.repeat(30);
+      const clamped = await request(app)
+        .post('/api/devices')
+        .set(auth(reg.token))
+        .send({ name: emoji, messageSpki: spki(genRsa().publicKey), signSpki: spki(genEc().publicKey) });
+      assert.equal(clamped.status, 201);
+      assert.equal(clamped.body.device.name, '🐶'.repeat(20));
+      assert.ok(clamped.body.device.name.length <= 40);
+      assert.equal(/[\ud800-\udbff]$/.test(clamped.body.device.name), false);
     });
 
     test('re-registration of the same pair updates lastSeen, a conflicting fingerprint is 409', async () => {

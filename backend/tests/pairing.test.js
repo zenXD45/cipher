@@ -8,6 +8,7 @@ import { Device } from '../models/Device.js';
 import { Pairing } from '../models/Pairing.js';
 import { makeIdentity, makeDevice, makeDeviceList, signRequest } from './deviceFixtures.js';
 import { storeStatement, DeviceListError } from '../utils/deviceLists.js';
+import { DEVICE_LIMITS } from '../config/limits.js';
 
 let app;
 
@@ -427,6 +428,88 @@ describe('device pairing and certification', () => {
       .set('content-type', 'application/json')
       .send(certBody);
     assert.equal(res.status, 403);
+  });
+
+  test('certify stops at the certified-device cap before any write', async () => {
+    const { reg, userId, identityResult, approver } = await bootstrapUser(`cap${uniq()}`);
+
+    // Nine certified devices including the approver; the 10th is the target.
+    const extras = [];
+    for (let i = 0; i < DEVICE_LIMITS.certified - 2; i++) {
+      const extra = makeDevice(userId, identityResult, `Filled ${i}`);
+      extra.device.status = 'certified';
+      extra.device.certifiedEpoch = 1;
+      await Device.create({ ...extra.device });
+      extras.push(extra);
+    }
+    const baseList = makeDeviceList(
+      userId,
+      identityResult,
+      [approver, ...extras.map((extra) => certifiedEntry(extra, 1))],
+      1
+    );
+    await User.updateOne(
+      { _id: userId },
+      { $set: { deviceList: { ...baseList, epoch: 1 } } }
+    );
+
+    const tenth = await seedPending(userId, identityResult);
+    const startTenth = await startPair({ reg, approver, deviceId: tenth.device.deviceId });
+    const tenthList = makeDeviceList(
+      userId,
+      identityResult,
+      [approver, ...extras.map((extra) => certifiedEntry(extra, 1)), certifiedEntry(tenth, 2)],
+      2
+    );
+    const tenthBody = JSON.stringify({
+      pairId: startTenth.res.body.pairId,
+      certificate: tenth.certificate,
+      deviceList: tenthList.statement,
+      statementSignature: tenthList.signature
+    });
+    const tenthRes = await request(app)
+      .post(`/api/devices/${tenth.device.deviceId}/certify`)
+      .set(auth(reg.token))
+      .set(signRequest(approver, 'POST', `/api/devices/${tenth.device.deviceId}/certify`, tenthBody))
+      .set('content-type', 'application/json')
+      .send(tenthBody);
+    assert.equal(tenthRes.status, 200, 'the 10th certified device is allowed');
+    assert.equal((await User.findById(userId).lean()).deviceList.epoch, 2);
+
+    // The 11th is refused before the signed list or its device row advances.
+    const eleventh = await seedPending(userId, identityResult);
+    const startEleventh = await startPair({ reg, approver, deviceId: eleventh.device.deviceId });
+    const eleventhList = makeDeviceList(
+      userId,
+      identityResult,
+      [
+        approver,
+        ...extras.map((extra) => certifiedEntry(extra, 1)),
+        certifiedEntry(tenth, 2),
+        certifiedEntry(eleventh, 3)
+      ],
+      3
+    );
+    const eleventhBody = JSON.stringify({
+      pairId: startEleventh.res.body.pairId,
+      certificate: eleventh.certificate,
+      deviceList: eleventhList.statement,
+      statementSignature: eleventhList.signature
+    });
+    const eleventhRes = await request(app)
+      .post(`/api/devices/${eleventh.device.deviceId}/certify`)
+      .set(auth(reg.token))
+      .set(signRequest(approver, 'POST', `/api/devices/${eleventh.device.deviceId}/certify`, eleventhBody))
+      .set('content-type', 'application/json')
+      .send(eleventhBody);
+    assert.equal(eleventhRes.status, 409);
+    assert.match(eleventhRes.body.error, /maximum number of devices/i);
+
+    assert.equal((await User.findById(userId).lean()).deviceList.epoch, 2, 'no list write');
+    const rejected = await Device.findOne({ userId, deviceId: eleventh.device.deviceId }).lean();
+    assert.equal(rejected.status, 'pending');
+    assert.equal(rejected.certificate, undefined);
+    assert.equal(rejected.certifiedEpoch, undefined);
   });
 
   test('storeStatement is one-winner per epoch (compare-and-swap)', async () => {

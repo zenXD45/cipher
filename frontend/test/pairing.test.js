@@ -5,12 +5,13 @@ import {
   createEcdhPair,
   deriveEcdhSecret,
   pairingCode,
+  assertPairingTargetBinding,
   encryptIdentityBundle,
   decryptIdentityBundle,
   signKeyAck,
   verifyKeyAck
 } from '../src/lib/pairing.js';
-import { generateDeviceKeys, signCanonical } from '../src/lib/deviceCrypto.js';
+import { deviceFingerprint, generateDeviceKeys, signCanonical } from '../src/lib/deviceCrypto.js';
 
 test('EMOJI is exactly 64 unique entries', () => {
   assert.equal(EMOJI.length, 64);
@@ -82,4 +83,58 @@ test('key ack signs and verifies pairId + newDeviceId', async () => {
   const sig = await signKeyAck('pair1', 'new-device', signKeys.privateKey);
   assert.equal(await verifyKeyAck('pair1', 'new-device', sig, signKeys.publicKey), true);
   assert.equal(await verifyKeyAck('pair1', 'other-device', sig, signKeys.publicKey), false);
+});
+
+test('certify binding rejects a server key swap after the code was shown', async () => {
+  const approver = await generateDeviceKeys();
+  const target = await generateDeviceKeys();
+  const rogue = await generateDeviceKeys();
+  const session = {
+    approverFp: await deviceFingerprint(approver.messageKeys.publicKey, approver.signKeys.publicKey),
+    newFp: await deviceFingerprint(target.messageKeys.publicKey, target.signKeys.publicKey)
+  };
+  let certifyCalls = 0;
+  let listedFingerprints = [];
+  const attempt = async (row) => {
+    await assertPairingTargetBinding({
+      session,
+      targetMessageSpki: row.messageKeys.publicKey,
+      targetSignSpki: row.signKeys.publicKey,
+      approverMessageSpki: approver.messageKeys.publicKey,
+      approverSignSpki: approver.signKeys.publicKey
+    });
+    certifyCalls += 1;
+    listedFingerprints = [await deviceFingerprint(row.messageKeys.publicKey, row.signKeys.publicKey)];
+  };
+
+  await attempt(target);
+  assert.equal(certifyCalls, 1);
+
+  await assert.rejects(attempt(rogue), /key changed/i);
+  assert.equal(certifyCalls, 1, 'no certify request may follow a swapped key');
+  assert.deepEqual(listedFingerprints, [session.newFp], 'the list keeps the approved keys');
+
+  // A swapped approver key also aborts, even when the target is unchanged.
+  await assert.rejects(
+    assertPairingTargetBinding({
+      session,
+      targetMessageSpki: target.messageKeys.publicKey,
+      targetSignSpki: target.signKeys.publicKey,
+      approverMessageSpki: rogue.messageKeys.publicKey,
+      approverSignSpki: rogue.signKeys.publicKey
+    }),
+    /approving device key changed/i
+  );
+
+  // A session without a rendered code cannot certify anything.
+  await assert.rejects(
+    assertPairingTargetBinding({
+      session: {},
+      targetMessageSpki: target.messageKeys.publicKey,
+      targetSignSpki: target.signKeys.publicKey,
+      approverMessageSpki: approver.messageKeys.publicKey,
+      approverSignSpki: approver.signKeys.publicKey
+    }),
+    /pairing code is not ready/i
+  );
 });

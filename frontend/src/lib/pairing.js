@@ -1,5 +1,5 @@
 import { canon, canonicalB64, sha256Hex } from './canonical.js';
-import { signCanonical, verifyCanonical } from './deviceCrypto.js';
+import { deviceFingerprint, signCanonical, verifyCanonical } from './deviceCrypto.js';
 import { fromB64, toB64 } from './crypto.js';
 
 const encoder = new TextEncoder();
@@ -53,6 +53,27 @@ async function hkdfSha256(secretB64, salt, info) {
 export async function pairingCode(secret, approverFp, newFp, nonce, pairId) {
   const material = await hkdfSha256(secret, pairId, canon('cipher-pair-v1', approverFp, newFp, nonce));
   return Array.from(material.subarray(0, 7), (byte) => EMOJI[byte & 0x3f]);
+}
+
+// The user approved the code derived from these two device key sets. Before
+// certifying, re-read the pending row and the approver's own keys and require
+// both fingerprints to still match the session that produced the code.
+export async function assertPairingTargetBinding({
+  session,
+  targetMessageSpki,
+  targetSignSpki,
+  approverMessageSpki,
+  approverSignSpki
+}) {
+  if (!session?.newFp || !session?.approverFp) {
+    throw new Error('The pairing code is not ready; wait for the new device and try again');
+  }
+  if ((await deviceFingerprint(targetMessageSpki, targetSignSpki)) !== session.newFp) {
+    throw new Error('The new device key changed after the code was shown; start pairing again');
+  }
+  if ((await deviceFingerprint(approverMessageSpki, approverSignSpki)) !== session.approverFp) {
+    throw new Error('The approving device key changed; start pairing again');
+  }
 }
 
 // Encrypt the identity bundle with a key derived from the pairing secret,

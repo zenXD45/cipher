@@ -730,6 +730,74 @@ async function run(browser) {
   for (let i = 0; i < 7; i++) {
     await pageA.select(`select[aria-label="Code emoji ${i + 1}"]`, emoji[i]);
   }
+
+  step = 'a server key swap after the code was shown aborts certification';
+  const rogueMessageSpki = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    .publicKey.export({ type: 'spki', format: 'der' })
+    .toString('base64');
+  const rogueSignSpki = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+    .publicKey.export({ type: 'spki', format: 'der' })
+    .toString('base64');
+  let certifyAttempts = 0;
+  let swappedPending = false;
+  const swapHandler = async (req) => {
+    try {
+      if (req.method() === 'POST' && req.url().includes('/certify')) certifyAttempts += 1;
+      if (
+        req.method() === 'GET' &&
+        req.url().endsWith('/api/devices') &&
+        !swappedPending
+      ) {
+        swappedPending = true;
+        const original = await fetch(req.url(), { headers: req.headers() });
+        const data = await original.json();
+        for (const device of data.devices ?? []) {
+          if (device.status === 'pending') {
+            device.messageSpki = rogueMessageSpki;
+            device.signSpki = rogueSignSpki;
+          }
+        }
+        await req.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(data)
+        });
+        return;
+      }
+      await req.continue();
+    } catch {
+      await req.continue().catch(() => {});
+    }
+  };
+  await pageA.setRequestInterception(true);
+  pageA.on('request', swapHandler);
+  await pageA.evaluate(() => {
+    const btn = [...document.querySelectorAll('[role="dialog"] button')].find((b) =>
+      b.textContent.includes('Approve device')
+    );
+    btn?.click();
+  });
+  const swapError = await waitFor(
+    pageA,
+    () => pageA.$eval('.pairing-dialog [role="alert"]', (node) => node.textContent.trim()).catch(() => null),
+    8000,
+    'key-swap refusal'
+  );
+  pageA.off('request', swapHandler);
+  await pageA.setRequestInterception(false);
+  check('a swapped pending key is refused', /key changed/i.test(swapError), swapError);
+  check('no certify request follows a swapped key', certifyAttempts === 0, String(certifyAttempts));
+  const afterSwap = await fetch(`${BASE}/api/devices`, {
+    headers: { Authorization: `Bearer ${await pageA.evaluate(() => localStorage.getItem('cipher:token'))}` }
+  }).then((res) => res.json());
+  const afterSwapTarget = afterSwap.devices.find((device) => device.status === 'pending');
+  check(
+    'the rogue keys never reach the device list',
+    Boolean(afterSwapTarget) &&
+      afterSwapTarget.messageSpki !== rogueMessageSpki &&
+      afterSwapTarget.signSpki !== rogueSignSpki
+  );
+
   await pageA.evaluate(() => {
     const btn = [...document.querySelectorAll('[role="dialog"] button')].find((b) =>
       b.textContent.includes('Approve device')
@@ -996,6 +1064,72 @@ async function run(browser) {
   );
   check('a message sent after approval reaches the new device', readOnNewDevice === 'verified', String(readOnNewDevice));
 
+  step = 'a certified device that lost the identity bundle still sends';
+  await pageB.evaluate(async (userId) => {
+    await new Promise((resolve, reject) => {
+      const open = indexedDB.open('cipher-keys', 2);
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction('keys', 'readwrite');
+        const store = tx.objectStore('keys');
+        const req = store.get(`device:${userId}`);
+        req.onsuccess = () => {
+          store.put({ ...req.result, identityKeys: null, identityPublic: null }, `device:${userId}`);
+        };
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+    });
+  }, me.user.id);
+  await pageB.reload({ waitUntil: 'domcontentloaded' });
+  await waitFor(pageB, () => pageB.$('.sidebar .wordmark'), 20000, 'bundleless device shell');
+  const bundleless = await pageB.evaluate(async (userId) => {
+    const state = await new Promise((resolve, reject) => {
+      const open = indexedDB.open('cipher-keys', 2);
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const req = db.transaction('keys', 'readonly').objectStore('keys').get(`device:${userId}`);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      };
+    });
+    return { identityKeys: state.identityKeys, status: state.status };
+  }, me.user.id);
+  check('a certified device without the bundle invents no identity keys', bundleless.identityKeys === null, JSON.stringify(bundleless));
+  check('the bundleless device is still certified', bundleless.status === 'certified');
+  await openConversation(pageB, seeded.verifiedName);
+  const bundlelessText = `bundleless send ${suffix}`;
+  await typeSafely(pageB, 'textarea[name="message"]', bundlelessText);
+  await pageB.click('.send-btn');
+  await waitFor(
+    pageB,
+    () =>
+      pageB.evaluate(
+        (text) => [...document.querySelectorAll('.bubble-text')].some((node) => node.textContent.includes(text)),
+        bundlelessText
+      ),
+    12000,
+    'bundleless send bubble'
+  );
+  const receivedFromBundleless = await waitFor(
+    pageA,
+    () =>
+      pageA.evaluate((text) => {
+        const bubble = [...document.querySelectorAll('.message-bubble')].find((node) =>
+          node.textContent.includes(text)
+        );
+        return bubble ? bubble.dataset.authenticity : null;
+      }, bundlelessText),
+    12000,
+    'bundleless message on the peer'
+  );
+  check('a bundleless certified device sends a verifiable message', receivedFromBundleless === 'verified', String(receivedFromBundleless));
+
   step = 'legacy label on a fresh device without a peer identity';
   const freshLegacyName = await seedLegacyPeerForDevice(
     DB_URL,
@@ -1247,6 +1381,59 @@ async function run(browser) {
     'reset changes this device signing fingerprint',
     afterResetDevice.signFingerprint !== beforeResetDevice.signFingerprint
   );
+
+  step = 'a pending device gate can reset the identity';
+  const gateName = `gatereset${suffix}`;
+  const gateSignup = await fetch(`${BASE}/api/auth/signup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: gateName, password: PASSWORD })
+  });
+  check('a second account signs up for the gate path', gateSignup.ok, String(gateSignup.status));
+  const gateUser = await gateSignup.json();
+
+  const ctxE = await browser.createBrowserContext();
+  const pageE = await ctxE.newPage();
+  await pageE.setViewport({ width: 1280, height: 900 });
+  pageE.on('pageerror', (err) => console.log('[gate-first error]', err.message));
+  await login(pageE, gateName);
+  await waitFor(pageE, () => pageE.$('.sidebar .wordmark'), 20000, 'gate first device chat');
+
+  const ctxF = await browser.createBrowserContext();
+  const pageF = await ctxF.newPage();
+  await pageF.setViewport({ width: 1280, height: 900 });
+  pageF.on('pageerror', (err) => console.log('[gate-pending error]', err.message));
+  await pageF.goto(BASE, { waitUntil: 'domcontentloaded' });
+  await waitFor(pageF, () => pageF.$('input[name="username"]'), 10000, 'gate pending login form');
+  await login(pageF, gateName);
+  const gateCopy = await waitFor(
+    pageF,
+    async () => {
+      const text = await pageF.evaluate(() => document.querySelector('.device-gate')?.innerText || '');
+      return text.includes('This device needs approval') ? text : null;
+    },
+    20000,
+    'pending gate for reset'
+  );
+  check('the pending gate offers sign out and reset', /sign out/i.test(gateCopy) && /reset/i.test(gateCopy), gateCopy);
+  await pageF.evaluate(() => {
+    [...document.querySelectorAll('.device-gate button')]
+      .find((button) => /reset/i.test(button.textContent))
+      ?.click();
+  });
+  await waitFor(pageF, () => pageF.$('#reset-title'), 5000, 'reset dialog from the pending gate');
+  await typeSafely(pageF, 'input[name="resetPassword"]', PASSWORD);
+  await typeSafely(pageF, 'input[name="confirmUsername"]', gateName);
+  await pageF.click('.reset-confirm');
+  await waitFor(pageF, () => pageF.$('.sidebar .wordmark'), 25000, 'chat after pending gate reset');
+  const gateReset = await serverState(gateUser.user.id);
+  check('pending gate reset keeps an identity', gateReset.hasIdentity);
+  check(
+    'pending gate reset certifies the pending browser',
+    gateReset.devices.filter((device) => device.status === 'certified').length === 1 && Boolean(await pageF.$('.sidebar .wordmark'))
+  );
+  await ctxE.close();
+  await ctxF.close();
 }
 
 async function resetDb() {

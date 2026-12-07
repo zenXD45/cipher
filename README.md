@@ -36,8 +36,8 @@ contacts verify once.
 - **Revoke** — a device stops receiving new messages immediately; the server
   also rejects its signed writes. Revocation does not take back identity keys
   the device already holds, so a suspected compromise needs identity reset.
-- **Reset identity** — requires a fresh password or Google sign-in and gives
-  the account a new identity. Contacts see a key-change warning and must
+- **Reset identity** — requires a fresh password or Google re-authentication and
+  gives the account a new identity. Contacts see a key-change warning and must
   re-verify. There is no recovery phrase or key backup: losing every certified
   device leaves reset as the only path.
 - `PUT /api/auth/keys` was removed and returns `410`. Legacy accounts migrate
@@ -59,15 +59,16 @@ database on **MongoDB Atlas (M0)**.
    URL-encode special characters in the password (`@` → `%40`, etc.).
 2. **Render** — New → Blueprint → this repo (`render.yaml` at the root).
    Set `MONGODB_URL` and `SENTRY_DSN`; `JWT_SECRET` is generated. Health
-   check: `/health`. Optional Google sign-in also needs
-   `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (set both or neither).
+   check: `/health`. Optional Google re-authentication (for identity reset and
+   account deletion) also needs `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`
+   (set both or neither).
 3. **Cloudflare Pages** — Workers & Pages → Create → Pages → Connect to
    Git. Select this repo, set **Root directory: `frontend`**, build
    command `npm run build`, output directory `dist`, and add:
    - `VITE_API_URL=https://<api>.onrender.com` (no trailing slash; baked
      in at build time)
    - `VITE_GOOGLE_CLIENT_ID` — optional; same client ID as the API's
-     `GOOGLE_CLIENT_ID`, required for Google sign-in and Google re-auth
+     `GOOGLE_CLIENT_ID`, required for Google re-auth
    - `VITE_SENTRY_DSN` — Sentry **Cipher Web** project DSN
    - `VITE_SENTRY_ENVIRONMENT=production`
    - `VITE_SENTRY_TRACES_SAMPLE_RATE=0.1`
@@ -128,16 +129,16 @@ The service worker is served from `frontend/public/sw.js`; redeploy the
 frontend (Cloudflare Pages/Vercel) after changing it. Notification permission
 is requested only when the user turns the toggle on in Settings.
 
-### Google sign-in (optional)
+### Google re-auth (optional)
 
 Set the same OAuth client ID in both places:
 
 - API: `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (both or neither)
 - Frontend build: `VITE_GOOGLE_CLIENT_ID`
 
-Google accounts need a fresh Google sign-in to reset the identity or delete the
-account. Without these values, password accounts still work and the Google
-button is not shown.
+Sign-in is password-based. Google accounts use a fresh Google re-authentication
+to reset the identity or delete the account. Without these values, password
+accounts still work and the Google re-auth button is not shown.
 
 ### Error monitoring (Sentry, optional)
 

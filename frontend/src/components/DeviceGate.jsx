@@ -17,6 +17,7 @@ export default function DeviceGate({ onRequestReset }) {
     deviceStatus,
     getPairing,
     joinPairing,
+    logout,
     pairingError,
     pairingSignal,
     openPairingSocket
@@ -140,6 +141,9 @@ export default function DeviceGate({ onRequestReset }) {
         <div className="mt-6 flex flex-wrap items-center gap-3">
           <Button type="button" variant="outline" onClick={() => setAttempt((n) => n + 1)}>
             Try again
+          </Button>
+          <Button type="button" variant="ghost" onClick={logout}>
+            Sign out
           </Button>
         </div>
 

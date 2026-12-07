@@ -53,7 +53,9 @@ export default function DevicesPanel() {
 
   useEffect(() => {
     let active = true;
-    const spki = deviceState?.identityKeys?.master?.publicKey;
+    const spki =
+      deviceState?.identityKeys?.master?.publicKey ??
+      deviceState?.identityPublic?.master?.publicKey;
     if (!spki) return undefined;
     fingerprint(spki).then((value) => {
       if (active) setIdentityFingerprint(value);
@@ -61,7 +63,10 @@ export default function DevicesPanel() {
     return () => {
       active = false;
     };
-  }, [deviceState?.identityKeys?.master?.publicKey]);
+  }, [
+    deviceState?.identityKeys?.master?.publicKey,
+    deviceState?.identityPublic?.master?.publicKey
+  ]);
 
   async function revoke(device) {
     if (busyId || device.deviceId === deviceId) return;
@@ -79,6 +84,11 @@ export default function DevicesPanel() {
       } else {
         const previous = deviceState?.deviceList?.statement;
         if (!previous) throw new Error('Your signed device list is not available');
+        if (!deviceState?.identityKeys?.master?.privateKey) {
+          throw new Error(
+            'This device is missing the account identity keys, so it cannot revoke devices. Sign in on a device that has them, or reset the identity.'
+          );
+        }
         const rows = previous.devices.map((entry) => {
           const row = {
             deviceId: entry.deviceId,

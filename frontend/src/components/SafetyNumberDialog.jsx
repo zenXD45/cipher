@@ -18,14 +18,15 @@ function groupedFingerprint(value) {
 }
 
 export default function SafetyNumberDialog({ peer, verified, legacyVerified, onVerify, onClose }) {
-  const { identityKeys } = useAuth();
+  const { identityKeys, identityPublic } = useAuth();
   const [ownFingerprint, setOwnFingerprint] = useState('');
   const [number, setNumber] = useState('');
   const peerFingerprint = peer?.identity?.masterFingerprint || '';
 
   useEffect(() => {
     let active = true;
-    const spki = identityKeys?.master?.publicKey;
+    const spki =
+      identityKeys?.master?.publicKey ?? identityPublic?.master?.publicKey;
     if (!spki) return undefined;
     fingerprint(spki).then((value) => {
       if (active) setOwnFingerprint(value);
@@ -33,7 +34,7 @@ export default function SafetyNumberDialog({ peer, verified, legacyVerified, onV
     return () => {
       active = false;
     };
-  }, [identityKeys?.master?.publicKey]);
+  }, [identityKeys?.master?.publicKey, identityPublic?.master?.publicKey]);
 
   useEffect(() => {
     let active = true;

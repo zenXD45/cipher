@@ -229,6 +229,15 @@ export function createApp(overrides = {}) {
     res.set('X-Robots-Tag', 'noindex, nofollow');
     next();
   });
+  // Device, identity and verification reads are per-session and must never be
+  // served from a shared cache.
+  for (const prefix of ['/api/devices', '/api/identity', '/api/verifications']) {
+    app.use(prefix, (_req, res, next) => {
+      res.set('Cache-Control', 'no-store');
+      next();
+    });
+  }
+
   app.use('/api/invites', (req, res, next) => {
     const length = Number(req.headers['content-length']);
     if (Number.isFinite(length) && length > 2048) {

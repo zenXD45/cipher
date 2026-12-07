@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import { ChatProvider } from './context/ChatContext.jsx';
 import DeviceBlocked from './components/DeviceBlocked.jsx';
 import DeviceGate from './components/DeviceGate.jsx';
+import ResetIdentityDialog from './components/ResetIdentityDialog.jsx';
 import ChatLayout from './pages/ChatLayout.jsx';
 import InviteScreen from './pages/InviteScreen.jsx';
 import Login from './pages/Login.jsx';
@@ -14,6 +15,7 @@ function Gate({ initialInvite }) {
   const { user, ready, deviceStatus, bootstrapError } = useAuth();
   const [mode, setMode] = useState('login');
   const [inviteToken, setInviteToken] = useState(initialInvite ?? null);
+  const [resetOpen, setResetOpen] = useState(false);
 
   if (!ready) {
     return (
@@ -27,7 +29,14 @@ function Gate({ initialInvite }) {
   if (user) {
     if (bootstrapError === 'lost-key') return <DeviceBlocked reason="lost-key" />;
     if (deviceStatus === 'revoked') return <DeviceBlocked reason="revoked" />;
-    if (deviceStatus !== 'certified') return <DeviceGate />;
+    if (deviceStatus !== 'certified') {
+      return (
+        <>
+          <DeviceGate onRequestReset={() => setResetOpen(true)} />
+          {resetOpen ? <ResetIdentityDialog onClose={() => setResetOpen(false)} /> : null}
+        </>
+      );
+    }
 
     return (
       <AliasProvider>

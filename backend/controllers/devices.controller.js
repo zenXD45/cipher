@@ -26,20 +26,26 @@ import { signToken } from '../utils/token.js';
 import { verifyGoogleCredential, GoogleAuthError } from '../utils/google.js';
 import { profilePeers } from './users.controller.js';
 import { disconnectUserSockets } from '../sockets/index.js';
+import { DEVICE_LIMITS } from '../config/limits.js';
 
-const PENDING_CAP = 3;
 const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
 const PAIR_TTL_MS = 10 * 60 * 1000;
 const DEVICE_ID_RE = /^[0-9a-f]{32}$/;
 
-// NFC-normalize and strip Cf/Cc/bidi controls; cap at 40 code points (the
-// grapheme limit). Untrusted metadata, never used for trust decisions.
+// NFC-normalize and strip Cf/Cc/bidi controls; clamp to the 40 UTF-16 units
+// Device.name stores. Untrusted metadata, never used for trust decisions.
 function normalizeName(value) {
   if (typeof value !== 'string') return null;
   let name = value.normalize('NFC');
   name = name.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f]/g, '');
   name = name.trim();
-  if (name.length === 0 || [...name].length > 40) return null;
+  if (name.length > 40) {
+    name = name.slice(0, 40);
+    // Do not leave half of an astral code point at the cut.
+    if (/[\ud800-\udbff]$/.test(name)) name = name.slice(0, -1);
+    name = name.trim();
+  }
+  if (name.length === 0) return null;
   return name;
 }
 
@@ -104,7 +110,7 @@ export async function registerDevice(req, res) {
     status: 'pending',
     expiresAt: { $gt: new Date() }
   });
-  if (pending >= PENDING_CAP) return res.status(429).json({ error: 'Too many pending devices' });
+  if (pending >= DEVICE_LIMITS.pending) return res.status(429).json({ error: 'Too many pending devices' });
 
   const device = await Device.create({
     userId: req.userId,
@@ -683,6 +689,13 @@ export async function certifyDevice(req, res) {
 
   const newEpoch = deviceList.epoch;
 
+  // D15: refuse an eleventh certified device before touching the signed list or
+  // the device row, so the account cannot grow past the v2 envelope cap.
+  const certifiedCount = await Device.countDocuments({ userId: req.userId, status: 'certified' });
+  if (certifiedCount >= DEVICE_LIMITS.certified) {
+    return res.status(409).json({ error: 'This account already has the maximum number of devices' });
+  }
+
   // Store the signed list first, with a compare-and-swap on the previous epoch,
   // so a concurrent certify loses the race cleanly instead of leaving a device
   // certified but absent from the signed list (D11/D21).
@@ -824,12 +837,16 @@ export async function revokeDevice(req, res) {
   }
 
   // The revoked device was the legacy activeKey owner (device #1): clear the
-  // mirror. `identity` and `deviceList` are untouched.
+  // mirror and any pre-migration subscriptions that carry no deviceId.
   if (req.user.activeKey && target.messageFingerprint === req.user.activeKey.fingerprint) {
     await User.updateOne(
       { _id: req.userId, 'activeKey.fingerprint': target.messageFingerprint },
       { $unset: { activeKey: 1 } }
     );
+    await PushSubscription.deleteMany({
+      userId: req.userId,
+      $or: [{ deviceId: { $exists: false } }, { deviceId: null }]
+    });
   }
 
   await PushSubscription.deleteMany({ userId: req.userId, deviceId: target.deviceId });
