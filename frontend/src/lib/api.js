@@ -1,4 +1,5 @@
 import { API_BASE } from './config.js';
+import { signDeviceRequest } from './requestSigning.js';
 
 const TOKEN_KEY = 'cipher:token';
 
@@ -15,16 +16,17 @@ export function tokenPresent() {
   return Boolean(getToken());
 }
 
-async function request(path, { method = 'GET', body, headers = {} } = {}) {
+async function request(path, { method = 'GET', body, bodyString, headers = {} } = {}) {
   const token = getToken();
+  const payload = bodyString !== undefined ? bodyString : body ? JSON.stringify(body) : undefined;
   const res = await fetch(`${API_BASE}${path}`, {
     method,
     headers: {
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
+      ...(payload ? { 'Content-Type': 'application/json' } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...headers
     },
-    body: body ? JSON.stringify(body) : undefined
+    body: payload
   });
 
   let data = null;
@@ -46,7 +48,27 @@ async function request(path, { method = 'GET', body, headers = {} } = {}) {
   return data;
 }
 
+// Signed request from a specific device. The body is serialized once so the
+// signature covers exactly the bytes sent; the query is sent but not signed,
+// matching the server's path-only canonical.
+export async function deviceRequest(path, { method = 'GET', body, deviceId, signPrivateKey } = {}) {
+  const bodyString = body === undefined ? '' : JSON.stringify(body);
+  const { headers } = await signDeviceRequest({
+    deviceId,
+    method,
+    path: path.split('?')[0],
+    bodyString,
+    signPrivateKey
+  });
+  return request(path, {
+    method,
+    bodyString: body === undefined ? undefined : bodyString,
+    headers
+  });
+}
+
 export const api = {
+  deviceRequest,
   health: () => request('/health'),
   signup: (body) => request('/api/auth/signup', { method: 'POST', body }),
   login: (body) => request('/api/auth/login', { method: 'POST', body }),
@@ -57,8 +79,25 @@ export const api = {
   storeKey: (spki) => request('/api/auth/keys', { method: 'PUT', body: { spki } }),
   registerDevice: (body) => request('/api/devices', { method: 'POST', body }),
   devices: () => request('/api/devices'),
+  renameDevice: (id, body, device) =>
+    deviceRequest(`/api/devices/${encodeURIComponent(id)}`, { method: 'PATCH', body, ...device }),
+  startPairing: (id, body, device) =>
+    deviceRequest(`/api/devices/${encodeURIComponent(id)}/pair`, { method: 'POST', body, ...device }),
+  getPairing: (id) => request(`/api/devices/${encodeURIComponent(id)}/pair`),
+  joinPairing: (id, body, device) =>
+    deviceRequest(`/api/devices/${encodeURIComponent(id)}/pair/join`, { method: 'POST', body, ...device }),
+  certifyDevice: (id, body, device) =>
+    deviceRequest(`/api/devices/${encodeURIComponent(id)}/certify`, { method: 'POST', body, ...device }),
+  revokeDevice: (id, body, device) =>
+    deviceRequest(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE', body, ...device }),
   identityChallenge: () => request('/api/identity/challenge', { method: 'POST' }),
+  reauthChallenge: () => request('/api/identity/reauth-challenge', { method: 'POST' }),
   bootstrapIdentity: (body) => request('/api/identity/bootstrap', { method: 'POST', body }),
+  resetIdentity: (body, device) =>
+    deviceRequest('/api/identity/reset', { method: 'POST', body, ...device }),
+  verifications: () => request('/api/verifications'),
+  putVerification: (peerId, body, device) =>
+    deviceRequest(`/api/verifications/${encodeURIComponent(peerId)}`, { method: 'PUT', body, ...device }),
   searchUsers: (q) => request(`/api/users${q ? `?q=${encodeURIComponent(q)}` : ''}`),
   getUser: (id) => request(`/api/users/${id}`),
   blockedUsers: () => request('/api/users/blocked'),
@@ -75,6 +114,14 @@ export const api = {
     const qs = params.toString();
     return request(`/api/messages/${peerId}${qs ? `?${qs}` : ''}`);
   },
+  // Once identity exists, thread reads must be signed by a certified device.
+  threadSigned: (peerId, before, limit, device) => {
+    const params = new URLSearchParams();
+    if (before) params.set('before', before);
+    if (limit) params.set('limit', String(limit));
+    const qs = params.toString();
+    return deviceRequest(`/api/messages/${peerId}${qs ? `?${qs}` : ''}`, device);
+  },
   sendMessage: (peerId, body) => request(`/api/messages/${peerId}`, { method: 'POST', body }),
   markRead: (messageId) => request(`/api/messages/${messageId}/read`, { method: 'POST' }),
   createInvite: () => request('/api/invites', { method: 'POST' }),
@@ -83,6 +130,18 @@ export const api = {
   invites: () => request('/api/invites'),
   revokeInvite: (id) => request(`/api/invites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   pushPublicKey: () => request('/api/push/public-key'),
-  subscribePush: (body) => request('/api/push/subscribe', { method: 'POST', body }),
+  // Identity accounts must sign push subscribe so the row is device-scoped;
+  // pre-identity accounts keep the legacy unsigned call.
+  subscribePush: (body, device) => {
+    if (device?.deviceId && device?.signKeys?.privateKey && device?.identityKeys) {
+      return deviceRequest('/api/push/subscribe', {
+        method: 'POST',
+        body,
+        deviceId: device.deviceId,
+        signPrivateKey: device.signKeys.privateKey
+      });
+    }
+    return request('/api/push/subscribe', { method: 'POST', body });
+  },
   unsubscribePush: (endpoint) => request('/api/push/subscribe', { method: 'DELETE', body: { endpoint } })
 };

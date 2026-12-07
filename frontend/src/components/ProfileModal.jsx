@@ -43,7 +43,7 @@ function FieldLabel({ children }) {
 const inputClass = 'h-11 rounded-[9px] border-line-control bg-bg text-ink dark:bg-bg';
 
 export default function ProfileModal({ onClose }) {
-  const { user, updateSelf, logout } = useAuth();
+  const { user, updateSelf, logout, deviceState } = useAuth();
   const { refreshConversations } = useChat();
   const ownFingerprint = useOwnFingerprint();
   const onCloseRef = useRef(onClose);
@@ -180,7 +180,7 @@ export default function ProfileModal({ onClose }) {
     }
     setPushBusy(true);
     try {
-      const result = pushOn ? await disablePush() : await enablePush();
+      const result = pushOn ? await disablePush() : await enablePush(deviceState);
       setPushOn(pushOn ? false : Boolean(result.ok));
       setPushHint(result.guidance);
     } catch {

@@ -40,7 +40,7 @@ export async function currentPushSubscription() {
   }
 }
 
-export async function enablePush() {
+export async function enablePush(device) {
   if (!pushSupported()) return { ok: false, guidance: PUSH_UNSUPPORTED };
 
   const state = await api.pushPublicKey();
@@ -67,10 +67,13 @@ export async function enablePush() {
   }
 
   const keys = subscription.toJSON()?.keys || {};
-  await api.subscribePush({
-    endpoint: subscription.endpoint,
-    keys: { p256dh: keys.p256dh, auth: keys.auth }
-  });
+  await api.subscribePush(
+    {
+      endpoint: subscription.endpoint,
+      keys: { p256dh: keys.p256dh, auth: keys.auth }
+    },
+    device
+  );
   return { ok: true, guidance: 'Notifications are on for this device.' };
 }
 

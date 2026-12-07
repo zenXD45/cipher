@@ -1,4 +1,6 @@
-const raw = String(import.meta.env.VITE_API_URL || '').trim();
+// env is absent under `node --test`, where api.js is imported directly.
+const env = import.meta.env || {};
+const raw = String(env.VITE_API_URL || '').trim();
 
-export const API_BASE = raw || (import.meta.env.DEV ? 'http://localhost:5001' : '');
-export const IS_DEV = import.meta.env.DEV;
+export const API_BASE = raw || (env.DEV ? 'http://localhost:5001' : '');
+export const IS_DEV = Boolean(env.DEV);
