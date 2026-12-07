@@ -627,6 +627,7 @@ export async function revokeDevice(req, res) {
       throw err;
     }
 
+    const previousList = req.user.deviceList; // { statement, signature, epoch } snapshot
     try {
       await storeStatement(req.userId, body.deviceList, body.statementSignature);
     } catch (err) {
@@ -634,10 +635,24 @@ export async function revokeDevice(req, res) {
       throw err;
     }
 
-    await Device.updateOne(
-      { _id: target._id },
-      { $set: { status: 'revoked', revokedEpoch: body.deviceList.epoch }, $unset: { expiresAt: 1 } }
-    );
+    try {
+      const result = await Device.updateOne(
+        { _id: target._id },
+        { $set: { status: 'revoked', revokedEpoch: body.deviceList.epoch }, $unset: { expiresAt: 1 } }
+      );
+      if (result.matchedCount !== 1) throw new Error('Device revoke matched no device');
+    } catch (err) {
+      // Roll the signed list back so a failed device write cannot strand a
+      // revoked-in-list device that still holds full signed-write access.
+      // Best-effort: only reverts if the epoch has not advanced again.
+      if (previousList) {
+        await User.updateOne(
+          { _id: req.userId, 'deviceList.epoch': body.deviceList.epoch },
+          { $set: { deviceList: previousList } }
+        ).catch(() => {});
+      }
+      throw err;
+    }
 
     newList = { statement: body.deviceList, signature: body.statementSignature, epoch: body.deviceList.epoch };
   } else {
@@ -650,7 +665,10 @@ export async function revokeDevice(req, res) {
   // The revoked device was the legacy activeKey owner (device #1): clear the
   // mirror. `identity` and `deviceList` are untouched.
   if (req.user.activeKey && target.messageFingerprint === req.user.activeKey.fingerprint) {
-    await User.updateOne({ _id: req.userId }, { $unset: { activeKey: 1 } });
+    await User.updateOne(
+      { _id: req.userId, 'activeKey.fingerprint': target.messageFingerprint },
+      { $unset: { activeKey: 1 } }
+    );
   }
 
   await PushSubscription.deleteMany({ userId: req.userId, deviceId: target.deviceId });

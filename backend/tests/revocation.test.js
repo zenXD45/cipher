@@ -235,12 +235,13 @@ describe('device revocation', () => {
   test('a replayed or stale-list revoke fails with 409', async () => {
     const { reg, userId, identityResult, approver } = await bootstrapUser(`stale${uniq()}`);
     const second = await addCertifiedDevice(userId, identityResult, [approver], 'Second', 2);
+    const third = await addCertifiedDevice(userId, identityResult, [approver, second], 'Third', 3);
 
     const { statement, signature } = makeDeviceList(
       userId,
       identityResult,
-      [approver, revokedEntry(second)],
-      3
+      [approver, revokedEntry(second), third],
+      4
     );
     const body = { deviceList: statement, statementSignature: signature };
     const first = await doRevoke({ token: reg.token, approver, targetId: second.device.deviceId, body });
@@ -249,16 +250,88 @@ describe('device revocation', () => {
     // Replay the identical revoke (device already revoked).
     const replay = await doRevoke({ token: reg.token, approver, targetId: second.device.deviceId, body });
     assert.equal(replay.status, 409);
+    assert.match(replay.body.error, /already revoked/);
 
-    // Stale list: revoke the other device at an epoch that does not advance.
-    const stale = makeDeviceList(userId, identityResult, [revokedEntry(approver), revokedEntry(second)], 3);
+    // Stale list: revoke the still-certified third device with an epoch-4 list
+    // forked from the pre-revoke state. It passes every earlier guard and dies
+    // in the device-list epoch check / CAS, leaving the device certified.
+    const stale = makeDeviceList(userId, identityResult, [approver, second, revokedEntry(third)], 4);
     const staleRes = await doRevoke({
       token: reg.token,
       approver,
-      targetId: approver.device.deviceId,
+      targetId: third.device.deviceId,
       body: { deviceList: stale.statement, statementSignature: stale.signature }
     });
     assert.equal(staleRes.status, 409);
+    assert.match(staleRes.body.error, /already advanced/);
+
+    const kept = await Device.findOne({ userId, deviceId: third.device.deviceId }).lean();
+    assert.equal(kept.status, 'certified');
+    assert.equal(kept.revokedEpoch, undefined);
+    const user = await User.findById(userId).lean();
+    assert.equal(user.deviceList.epoch, 4);
+    assert.equal(
+      user.deviceList.statement.devices.find((d) => d.deviceId === second.device.deviceId).status,
+      'revoked'
+    );
+  });
+
+  test('a signed list that changes another device is rejected', async () => {
+    const { reg, userId, identityResult, approver } = await bootstrapUser(`wrong${uniq()}`);
+    const second = await addCertifiedDevice(userId, identityResult, [approver], 'Second', 2);
+
+    // Correctly signed epoch-3 list, but it revokes `approver`, not the target.
+    const wrong = makeDeviceList(userId, identityResult, [revokedEntry(approver), second], 3);
+    const wrongRes = await doRevoke({
+      token: reg.token,
+      approver,
+      targetId: second.device.deviceId,
+      body: { deviceList: wrong.statement, statementSignature: wrong.signature }
+    });
+    assert.equal(wrongRes.status, 400);
+    assert.match(wrongRes.body.error, /expected revoke/);
+
+    // An add is not a revoke of the target either.
+    const added = makeDevice(userId, identityResult, 'Fourth');
+    added.device.certifiedEpoch = 3;
+    const addList = makeDeviceList(userId, identityResult, [approver, second, added], 3);
+    const addRes = await doRevoke({
+      token: reg.token,
+      approver,
+      targetId: second.device.deviceId,
+      body: { deviceList: addList.statement, statementSignature: addList.signature }
+    });
+    assert.equal(addRes.status, 400);
+    assert.match(addRes.body.error, /expected revoke/);
+
+    assert.equal((await User.findById(userId).lean()).deviceList.epoch, 2);
+    assert.equal((await Device.findOne({ userId, deviceId: second.device.deviceId }).lean()).status, 'certified');
+  });
+
+  test('a failed device write rolls the signed list back', async () => {
+    const { reg, userId, identityResult, approver } = await bootstrapUser(`roll${uniq()}`);
+    const second = await addCertifiedDevice(userId, identityResult, [approver], 'Second', 2);
+    const { statement, signature } = makeDeviceList(userId, identityResult, [approver, revokedEntry(second)], 3);
+    const body = { deviceList: statement, statementSignature: signature };
+
+    // The revoke write matches no row: the stored list must be rolled back so
+    // the device is not left revoked-in-list yet certified in its row.
+    const original = Device.updateOne;
+    Device.updateOne = async () => ({ matchedCount: 0, modifiedCount: 0 });
+    let res;
+    try {
+      res = await doRevoke({ token: reg.token, approver, targetId: second.device.deviceId, body });
+    } finally {
+      Device.updateOne = original;
+    }
+    assert.equal(res.status, 500);
+    assert.equal((await Device.findOne({ userId, deviceId: second.device.deviceId }).lean()).status, 'certified');
+    assert.equal((await User.findById(userId).lean()).deviceList.epoch, 2);
+
+    // The same list is retryable (it was not consumed by the failed write).
+    const retry = await doRevoke({ token: reg.token, approver, targetId: second.device.deviceId, body });
+    assert.equal(retry.status, 200);
+    assert.equal((await User.findById(userId).lean()).deviceList.epoch, 3);
   });
 
   test('a device owned by another user cannot be revoked', async () => {
