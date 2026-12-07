@@ -211,6 +211,33 @@ export function sealV2({ senderId, recipientId, senderDevice, devices, senderEpo
   };
 }
 
+// Re-signs a v2 envelope after a mutation. Used by the negative tests so a
+// single intended check fails instead of the signature masking it.
+export function resignV2(body, senderDevice, senderId, recipientId) {
+  const keys = [...body.payload.keys].sort((a, b) =>
+    a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0
+  );
+  const keysHash = sha256Hex(
+    canon('cipher-msg-keys-v1', ...keys.map((k) => canon(k.userId, k.deviceId, k.keyId, k.wrappedKey)))
+  );
+  const header = canon(
+    'cipher-msg-v2',
+    senderId,
+    recipientId,
+    body.senderDeviceId,
+    body.nonce,
+    String(body.payload.v),
+    body.payload.alg,
+    body.payload.iv,
+    body.payload.ct,
+    String(body.senderEpoch),
+    String(body.recipientEpoch),
+    keysHash
+  );
+  body.signature = ecdsaSign(senderDevice.keys.signPrivate, header);
+  return body;
+}
+
 export function sealLegacySigned({
   senderId,
   recipientId,

@@ -13,7 +13,8 @@ import {
   makeDeviceList,
   signRequest,
   sealV2,
-  sealLegacySigned
+  sealLegacySigned,
+  resignV2
 } from './deviceFixtures.js';
 
 let app;
@@ -222,6 +223,70 @@ describe('message v2, signed legacy, and thread authorization', () => {
     assert.equal((await postMessage(a.reg.token, b.userId, wrongLengthIv)).status, 400);
   });
 
+  test('v2 send rejects duplicate, truncated, forged and altered fixture mutations', async () => {
+    const { a, b } = await certifiedPair('v2mut');
+    const base = () =>
+      sealV2({
+        senderId: a.userId,
+        recipientId: b.userId,
+        senderDevice: a.device,
+        devices: [a.device, b.device],
+        senderEpoch: 1,
+        recipientEpoch: 1,
+        text: 'mutation base'
+      });
+    const flip = (value) => (value[0] === 'A' ? 'B' : 'A') + value.slice(1);
+
+    const duplicate = base();
+    duplicate.payload.keys[1].deviceId = duplicate.payload.keys[0].deviceId;
+    assert.equal((await postMessage(a.reg.token, b.userId, duplicate)).status, 400);
+
+    const truncated = base();
+    truncated.payload.keys[0].wrappedKey = truncated.payload.keys[0].wrappedKey.slice(0, 100);
+    assert.equal((await postMessage(a.reg.token, b.userId, truncated)).status, 400);
+
+    // Re-signed so only the keyId/copy-set check can fail.
+    const wrongKeyId = base();
+    wrongKeyId.payload.keys[0].keyId = '0'.repeat(64);
+    resignV2(wrongKeyId, a.device, a.userId, b.userId);
+    assert.equal((await postMessage(a.reg.token, b.userId, wrongKeyId)).status, 409);
+
+    const badVersion = base();
+    badVersion.payload.v = 3;
+    assert.equal((await postMessage(a.reg.token, b.userId, badVersion)).status, 400);
+
+    const badAlg = base();
+    badAlg.payload.alg = 'AES-CBC';
+    assert.equal((await postMessage(a.reg.token, b.userId, badAlg)).status, 400);
+
+    const badCt = base();
+    badCt.payload.ct = flip(badCt.payload.ct);
+    assert.equal((await postMessage(a.reg.token, b.userId, badCt)).status, 403);
+
+    const foreign = makeIdentity(a.userId);
+    const badMaster = base();
+    badMaster.senderDevice.masterFingerprint = foreign.identity.masterFingerprint;
+    assert.equal((await postMessage(a.reg.token, b.userId, badMaster)).status, 403);
+
+    const badChainDevice = base();
+    badChainDevice.senderDevice.deviceId = 'f'.repeat(32);
+    assert.equal((await postMessage(a.reg.token, b.userId, badChainDevice)).status, 403);
+
+    const badSsk = base();
+    badSsk.senderDevice.selfSigningSpki = foreign.identity.selfSigningSpki;
+    assert.equal((await postMessage(a.reg.token, b.userId, badSsk)).status, 403);
+
+    const unknownDevice = base();
+    unknownDevice.senderDeviceId = 'e'.repeat(32);
+    unknownDevice.senderDevice.deviceId = 'e'.repeat(32);
+    resignV2(unknownDevice, a.device, a.userId, b.userId);
+    assert.equal((await postMessage(a.reg.token, b.userId, unknownDevice)).status, 403);
+
+    const badSignature = base();
+    badSignature.signature = flip(badSignature.signature);
+    assert.equal((await postMessage(a.reg.token, b.userId, badSignature)).status, 403);
+  });
+
   test('v2 send rejects an unsigned or wrong-device sender', async () => {
     const { a, b } = await certifiedPair('v2sig');
 
@@ -282,6 +347,16 @@ describe('message v2, signed legacy, and thread authorization', () => {
     const rejected = await postMessage(a.reg.token, b.userId, toIdentity);
     assert.equal(rejected.status, 409);
     assert.equal(rejected.body.error, 'This contact needs the updated Cipher.');
+
+    // The identity 409 wins even when the legacy shape itself is malformed.
+    const malformed = await postMessage(a.reg.token, b.userId, {
+      forSender: 'not-a-sealed-envelope',
+      forRecipient: 'not-a-sealed-envelope',
+      keyId: 'x',
+      nonce: 'x'
+    });
+    assert.equal(malformed.status, 409);
+    assert.equal(malformed.body.error, 'This contact needs the updated Cipher.');
 
     const pre = await legacyUser('pre');
     const invite = await request(app).post('/api/invites').set(auth(a.reg.token));

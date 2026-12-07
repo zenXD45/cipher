@@ -146,7 +146,7 @@ function parseV2Payload(payload) {
   }
   if (payload.v !== 2) return { error: 'payload.v must be 2' };
   if (payload.alg !== 'AES-GCM') return { error: 'payload.alg must be AES-GCM' };
-  if (typeof payload.ct !== 'string' || payload.ct.length === 0 || payload.ct.length > 64_000) {
+  if (typeof payload.ct !== 'string' || payload.ct.length === 0 || payload.ct.length > 48_000) {
     return { error: 'payload.ct must be a ciphertext string' };
   }
   if (!canonicalBytes(payload.iv, 12)) {
@@ -572,17 +572,18 @@ async function sendV2(req, res, recipient, sender, body) {
 // Legacy D18: rejected outright once the recipient has identity; a sender with
 // identity must sign the envelope and carry its device chain.
 async function sendLegacy(req, res, recipient, body) {
-  const forSender = validateSealed(body.forSender, 'forSender');
-  const forRecipient = validateSealed(body.forRecipient, 'forRecipient');
-  if (forSender) return res.status(400).json({ error: forSender });
-  if (forRecipient) return res.status(400).json({ error: forRecipient });
-
+  // D18 mandates the 409 shape regardless of how malformed the legacy body is.
   if (recipient.identity) {
     if (certifiedFromList(recipient).length === 0) {
       return res.status(409).json({ error: NO_DEVICE });
     }
     return res.status(409).json({ error: LEGACY_UPDATED });
   }
+
+  const forSender = validateSealed(body.forSender, 'forSender');
+  const forRecipient = validateSealed(body.forRecipient, 'forRecipient');
+  if (forSender) return res.status(400).json({ error: forSender });
+  if (forRecipient) return res.status(400).json({ error: forRecipient });
 
   if (!recipient.activeKey) {
     return res.status(400).json({ error: 'Recipient has not set up encryption yet' });
