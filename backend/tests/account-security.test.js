@@ -266,6 +266,14 @@ describe('account security', () => {
       res.body.user.deviceList.statement.devices.map((device) => device.deviceId),
       [approver.device.deviceId]
     );
+    assert.equal(res.body.user.devices.length, 1);
+    assert.equal(res.body.user.devices[0].deviceId, approver.device.deviceId);
+    assert.equal(res.body.user.devices[0].messageSpki, approver.device.messageSpki);
+    assert.equal(res.body.user.devices[0].status, 'certified');
+    assert.equal(
+      res.body.user.devices.some((device) => device.deviceId === pending.device.deviceId),
+      false
+    );
 
     const wire = JSON.stringify(res.body.user);
     assert.equal(wire.includes(pending.device.deviceId), false);

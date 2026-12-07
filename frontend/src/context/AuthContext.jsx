@@ -325,7 +325,8 @@ export function AuthProvider({ children }) {
       ...state,
       status: result.device?.status === 'certified' ? 'certified' : 'pending',
       deviceList: list,
-      certifiedEpoch: list.epoch
+      certifiedEpoch: list.epoch,
+      deviceCertificate: result.device?.certificate ?? state.deviceCertificate ?? null
     };
     await keyStore.setDeviceState(userId, state);
     setDeviceStateValue(state);

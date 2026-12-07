@@ -67,8 +67,42 @@ export function decideListUpdate({ isOwn = false, pinned, next, userInitiated = 
   };
 }
 
-// D18: once a peer identity has been seen, legacy is never an option again.
-// `legacySupported` is the caller's statement that the peer still has a legacy
+// The server's public device rows are unsigned. Accept one only when the
+// pinned signed list has a certified entry for the same deviceId and both SPKIs
+// hash to that entry's signed fingerprints. Pending, revoked and unlisted
+// devices are ignored.
+export async function verifiedPeerDevices(profileDevices, statement) {
+  if (!Array.isArray(profileDevices) || !Array.isArray(statement?.devices)) return [];
+  const listed = new Map(statement.devices.map((entry) => [entry.deviceId, entry]));
+  const verified = [];
+
+  for (const device of profileDevices) {
+    if (device?.status !== 'certified' || typeof device.deviceId !== 'string') continue;
+    const entry = listed.get(device.deviceId);
+    if (!entry || entry.status !== 'certified') continue;
+    if (typeof device.messageSpki !== 'string' || typeof device.signSpki !== 'string') continue;
+
+    let messageFingerprint;
+    let signFingerprint;
+    try {
+      messageFingerprint = await fingerprint(device.messageSpki);
+      signFingerprint = await fingerprint(device.signSpki);
+    } catch {
+      continue;
+    }
+    if (
+      messageFingerprint !== entry.messageFingerprint ||
+      signFingerprint !== entry.signFingerprint
+    ) {
+      continue;
+    }
+    verified.push({ ...device, status: 'certified' });
+  }
+
+  return verified;
+}
+
+// D18: once a peer identity has been seen, legacy is never an option again.// `legacySupported` is the caller's statement that the peer still has a legacy
 // key (no identity) and this browser can seal to it.
 export function chooseSendShape(peer = {}, own = {}) {
   if (peer.blocked) return 'blocked';

@@ -22,7 +22,7 @@ function signedDeviceList(user) {
   return { statement, signature, epoch };
 }
 
-function profileFor(user) {
+function profileFor(user, devices = []) {
   return {
     id: String(user._id),
     username: user.username,
@@ -35,6 +35,19 @@ function profileFor(user) {
     // The signed list only ever lists certified and revoked devices; pending
     // devices are deliberately not part of the public profile.
     deviceList: signedDeviceList(user),
+    // Certified device public keys let a sender wrap to every certified device.
+    // Each SPKI must be checked against the signed list fingerprints by the
+    // client; this field is never trusted on its own.
+    devices: devices.map((device) => ({
+      deviceId: device.deviceId,
+      messageSpki: device.messageSpki,
+      messageFingerprint: device.messageFingerprint,
+      signSpki: device.signSpki,
+      signFingerprint: device.signFingerprint,
+      certificate: device.certificate || null,
+      status: device.status,
+      certifiedEpoch: device.certifiedEpoch ?? null
+    })),
     createdAt: user.createdAt
   };
 }
@@ -82,7 +95,13 @@ export async function getUser(req, res) {
     if (access !== 'ok') return res.status(403).json({ error: 'You are not connected to this user' });
   }
 
-  res.json({ user: profileFor(user) });
+  // Certified device public keys for message wrapping. Pending and revoked
+  // devices are excluded; the signed list remains the source of truth.
+  const devices = await Device.find({ userId: user._id, status: 'certified' })
+    .select('deviceId messageSpki messageFingerprint signSpki signFingerprint certificate status certifiedEpoch')
+    .lean();
+
+  res.json({ user: profileFor(user, devices) });
 }
 
 export async function listBlocked(req, res) {

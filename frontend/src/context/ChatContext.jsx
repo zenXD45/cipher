@@ -19,6 +19,7 @@ import {
   listStatementHash,
   markPeerIdentitySeen,
   peerIdentitySeen,
+  verifiedPeerDevices,
   verifyPeerProfile
 } from '../lib/peerTrust.js';
 import { useAuth } from './AuthContext.jsx';
@@ -133,6 +134,17 @@ async function applyVerificationRow(row, pin, userId, certifiedSigners) {
   return true;
 }
 
+// verifyV2Message expects the statement, not the { statement, signature,
+// epoch } wrapper the server and the pin store use.
+function messageVerifyPin(pin) {
+  if (!pin) return null;
+  return {
+    masterSpki: pin.masterSpki,
+    masterFingerprint: pin.masterFingerprint,
+    deviceList: pin.deviceList?.statement ?? pin.deviceList
+  };
+}
+
 async function buildSenderChain(state, userId) {  if (!state?.deviceId || !state?.messageKeys?.publicKey || !state?.signKeys?.publicKey) {
     throw new Error('This device is not ready to send yet');
   }
@@ -220,19 +232,11 @@ export function ChatProvider({ children }) {
     }
   }, []);
 
-  const rememberProfileDevices = useCallback((profile, deviceList) => {
-    if (!profile?.publicKey?.spki || !profile.publicKey.fingerprint) return;
-    const devices = deviceList?.statement?.devices;
-    if (!Array.isArray(devices)) return;
-    for (const entry of devices) {
-      if (entry.status === 'certified' && entry.messageFingerprint === profile.publicKey.fingerprint) {
-        peerDeviceKeysRef.current.set(entry.deviceId, profile.publicKey.spki);
-      }
-    }
-    for (const entry of devices) {
-      if (entry.status === 'certified' && entry.messageSpki) {
-        peerDeviceKeysRef.current.set(entry.deviceId, entry.messageSpki);
-      }
+  const rememberProfileDevices = useCallback(async (profile, deviceList) => {
+    const statement = deviceList?.statement ?? deviceList;
+    const verified = await verifiedPeerDevices(profile?.devices, statement);
+    for (const device of verified) {
+      peerDeviceKeysRef.current.set(device.deviceId, device.messageSpki);
     }
   }, []);
 
@@ -345,7 +349,9 @@ export function ChatProvider({ children }) {
           identity: verified.identity,
           deviceList: verified.deviceList,
           identitySeen: seen,
-          verified: localVerified(userId, profile.id, stored),
+          verified: verified.reason === 'identity-changed'
+            ? false
+            : localVerified(userId, profile.id, stored),
           notice: null
         };
       }
@@ -517,8 +523,8 @@ export function ChatProvider({ children }) {
         const profile = profileResult.user;
         const trust = await resolvePeerTrust(profile);
         peerPinRef.current = trust.pin;
-        rememberDeviceKeys(thread.messages);
-        rememberProfileDevices(profile, trust.deviceList);
+        await rememberProfileDevices(profile, trust.deviceList);
+        await rememberDeviceKeys(thread.messages);
 
         let legacyKey = { fingerprint: null, warning: false, verified: false };
         if (!trust.identity) {
@@ -526,7 +532,7 @@ export function ChatProvider({ children }) {
         }
 
         let verified = trust.verified;
-        if (!verified && trust.pin) {
+        if (!verified && trust.pin && !trust.blocked) {
           const devices = deviceStateRef.current?.deviceList?.statement?.devices ?? [];
           const signers = new Set(
             devices.filter((d) => d.status === 'certified').map((d) => d.deviceId)
@@ -599,9 +605,16 @@ export function ChatProvider({ children }) {
       }
       markPeerIdentitySeen(userId, target);
       const statement = verified.deviceList.statement;
+      const existing = readJson(pinKey(userId, target));
+      const previousPin =
+        existing && existing.masterFingerprint !== verified.identity.masterFingerprint
+          ? existing
+          : existing?.previousPin ?? null;
       const pin = {
         masterSpki: verified.identity.masterSpki,
         masterFingerprint: verified.identity.masterFingerprint,
+        previousMasterFingerprint: previousPin?.masterFingerprint ?? null,
+        previousPin,
         identity: verified.identity,
         deviceList: verified.deviceList,
         epoch: statement.epoch,
@@ -634,7 +647,8 @@ export function ChatProvider({ children }) {
     }
   }, []);
 
-  const markVerified = useCallback(() => {    const pin = peerPinRef.current;
+  const markVerified = useCallback(() => {
+    const pin = peerPinRef.current;
     if (user && peer && pin?.masterFingerprint) {
       try {
         localStorage.setItem(verifiedKey(user.id, peer.id), pin.masterFingerprint);
@@ -711,7 +725,7 @@ export function ChatProvider({ children }) {
         }
         for (const entry of pin.deviceList.statement.devices) {
           if (entry.status !== 'certified') continue;
-          const messageSpki = entry.messageSpki ?? peerDeviceKeysRef.current.get(entry.deviceId);
+          const messageSpki = peerDeviceKeysRef.current.get(entry.deviceId);
           if (!messageSpki) {
             throw new Error(
               'This contact has a device this browser cannot address yet. Reload after they send a message.'
@@ -753,7 +767,7 @@ export function ChatProvider({ children }) {
         state = (await loadOwnDevices()) ?? deviceStateRef.current;
         const { user: freshProfile } = await api.getUser(activePeer.id);
         const trust = await resolvePeerTrust(freshProfile);
-        rememberProfileDevices(freshProfile, trust.deviceList);
+        await rememberProfileDevices(freshProfile, trust.deviceList);
         installTrust(freshProfile, trust);
         if (trust.blocked) throw new Error(TRUST_BLOCK_MESSAGES[trust.blocked] ?? 'Sending is blocked');
         if (!trust.pin) throw new Error('This contact’s device list is not available');
@@ -858,6 +872,7 @@ export function ChatProvider({ children }) {
       const peerId = activePeer?.id;
       const senderId = message.senderId || (message.mine ? ownId : peerId);
       const recipientId = message.recipientId || (message.mine ? peerId : ownId);
+      const ownSender = Boolean(ownId) && String(senderId) === String(ownId);
 
       if (message.payload?.v === 2) {
         const opened = await openMessageV2(message, {
@@ -868,17 +883,40 @@ export function ChatProvider({ children }) {
         if (opened.locked) return { locked: opened.locked };
 
         const pin = peerPinRef.current;
-        const verdict = await verifyV2Message(message, pin);
+        let verifyPin = messageVerifyPin(pin);
+        if (ownSender) {
+          if (!state.identityKeys?.master?.publicKey || !state.deviceList?.statement) {
+            return { text: opened.text, state: 'quarantine' };
+          }
+          verifyPin = {
+            masterSpki: state.identityKeys.master.publicKey,
+            masterFingerprint: await fingerprint(state.identityKeys.master.publicKey),
+            deviceList: state.deviceList.statement
+          };
+        }
+
+        const verdict = await verifyV2Message(message, verifyPin);
         let display = 'quarantine';
-        if (verdict === 'verified') {
-          const pinnedFingerprint = pin?.masterFingerprint;
+        if (verdict === 'verified') display = 'verified';
+        else if (verdict === 'device-removed') display = 'device-removed';
+
+        if (!ownSender) {
+          const pinnedFingerprint = verifyPin?.masterFingerprint;
           const currentFingerprint = activePeer?.identity?.masterFingerprint;
-          display =
-            pinnedFingerprint && currentFingerprint && pinnedFingerprint !== currentFingerprint
-              ? 'previous-identity'
-              : 'verified';
-        } else if (verdict === 'device-removed') {
-          display = 'device-removed';
+          if (
+            display === 'verified' &&
+            pinnedFingerprint &&
+            currentFingerprint &&
+            pinnedFingerprint !== currentFingerprint
+          ) {
+            display = 'previous-identity';
+          }
+          if (display !== 'verified' && display !== 'device-removed' && pin?.previousPin) {
+            const previousVerdict = await verifyV2Message(message, messageVerifyPin(pin.previousPin));
+            if (previousVerdict === 'verified' || previousVerdict === 'device-removed') {
+              display = 'previous-identity';
+            }
+          }
         }
         return { text: opened.text, state: display };
       }
@@ -892,11 +930,35 @@ export function ChatProvider({ children }) {
       if (opened.locked) return { locked: opened.locked };
 
       const pin = peerPinRef.current;
+      let senderIdentity = pin;
+      if (ownSender) {
+        senderIdentity = state.identityKeys?.master?.publicKey
+          ? {
+              masterSpki: state.identityKeys.master.publicKey,
+              masterFingerprint: await fingerprint(state.identityKeys.master.publicKey)
+            }
+          : null;
+      }
+
       let display = 'legacy-unauthenticated';
-      if (message.senderDevice && pin?.masterSpki) {
+      if (message.senderDevice && senderIdentity?.masterSpki) {
+        let verified = false;
         try {
-          display = (await verifyLegacySigned(message, pin)) ? 'legacy-device-verified' : 'quarantine';
+          verified = await verifyLegacySigned(message, senderIdentity);
         } catch {
+          verified = false;
+        }
+        if (verified) {
+          display = 'legacy-device-verified';
+        } else if (!ownSender && pin?.previousPin) {
+          try {
+            display = (await verifyLegacySigned(message, pin.previousPin))
+              ? 'previous-identity'
+              : 'quarantine';
+          } catch {
+            display = 'quarantine';
+          }
+        } else {
           display = 'quarantine';
         }
       }
@@ -977,26 +1039,30 @@ export function ChatProvider({ children }) {
       const state = deviceStateRef.current;
       const token = getToken();
       if (!token || state?.status === 'revoked') return;
-
-      let auth = { token };
-      if (state?.deviceId && state?.identityKeys && state?.signKeys?.privateKey) {
-        try {
-          auth = {
-            token,
-            ...(await signSocketHandshake({
-              deviceId: state.deviceId,
-              token,
-              signPrivateKey: state.signKeys.privateKey
-            }))
-          };
-        } catch {
-          /* fall back to the token-only handshake; the server decides */
-        }
-      }
       if (disposed) return;
 
       socket = io(API_BASE || window.location.origin, {
-        auth,
+        // Rebuild the device signature on every attempt so a reconnect never
+        // replays a stale timestamp or nonce.
+        auth: (callback) => {
+          const currentToken = getToken();
+          const currentState = deviceStateRef.current;
+          if (!currentToken) {
+            callback({});
+            return;
+          }
+          if (currentState?.deviceId && currentState?.signKeys?.privateKey) {
+            signSocketHandshake({
+              deviceId: currentState.deviceId,
+              token: currentToken,
+              signPrivateKey: currentState.signKeys.privateKey
+            })
+              .then((handshake) => callback({ token: currentToken, ...handshake }))
+              .catch(() => callback({ token: currentToken }));
+            return;
+          }
+          callback({ token: currentToken });
+        },
         transports: ['websocket']
       });
       socketRef.current = socket;
@@ -1019,7 +1085,7 @@ export function ChatProvider({ children }) {
       socket.on('profile:update', async (profile) => {
         try {
           const trust = await resolvePeerTrust(profile);
-          rememberProfileDevices(profile, trust.deviceList);
+          await rememberProfileDevices(profile, trust.deviceList);
           installTrust(profile, trust);
         } catch {
           /* keep the pinned state on a failed refresh */

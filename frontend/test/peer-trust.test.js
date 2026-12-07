@@ -14,6 +14,7 @@ import {
   listStatementHash,
   markPeerIdentitySeen,
   peerIdentitySeen,
+  verifiedPeerDevices,
   verifyPeerProfile
 } from '../src/lib/peerTrust.js';
 
@@ -242,6 +243,60 @@ test('verifyPeerProfile accepts a signed list and rejects a bad list signature',
   );
   assert.equal(rejected.ok, false);
   assert.equal(rejected.reason, 'bad-device-list-signature');
+});
+
+test('verifiedPeerDevices accepts only SPKIs that match the signed list', async () => {
+  const { messageKeys, signKeys } = await generateDeviceKeys();
+  const other = await generateDeviceKeys();
+  const messageFingerprint = await fingerprint(messageKeys.publicKey);
+  const signFingerprint = await fingerprint(signKeys.publicKey);
+  const signedList = {
+    v: 1,
+    userId: PEER_ID,
+    epoch: 1,
+    masterFingerprint: MASTER_FP,
+    devices: [
+      {
+        deviceId: 'device-a',
+        messageFingerprint,
+        signFingerprint,
+        status: 'certified',
+        certifiedEpoch: 1
+      }
+    ]
+  };
+  const row = {
+    deviceId: 'device-a',
+    messageSpki: messageKeys.publicKey,
+    messageFingerprint,
+    signSpki: signKeys.publicKey,
+    signFingerprint,
+    certificate: 'cert',
+    status: 'certified',
+    certifiedEpoch: 1
+  };
+
+  const accepted = await verifiedPeerDevices([row], signedList);
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].messageSpki, messageKeys.publicKey);
+
+  const swapped = await verifiedPeerDevices(
+    [{ ...row, messageSpki: other.messageKeys.publicKey }],
+    signedList
+  );
+  assert.equal(swapped.length, 0);
+
+  const swappedSign = await verifiedPeerDevices(
+    [{ ...row, signSpki: other.signKeys.publicKey }],
+    signedList
+  );
+  assert.equal(swappedSign.length, 0);
+
+  const pending = await verifiedPeerDevices([{ ...row, status: 'pending' }], signedList);
+  assert.equal(pending.length, 0);
+
+  const unlisted = await verifiedPeerDevices([{ ...row, deviceId: 'device-b' }], signedList);
+  assert.equal(unlisted.length, 0);
 });
 
 test('a changed master fingerprint blocks until the user accepts it', async () => {
