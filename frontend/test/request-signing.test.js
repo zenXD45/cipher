@@ -149,8 +149,7 @@ test('deviceRequest signs and sends the exact same body bytes', async () => {
   }
 });
 
-test('threadSigned signs the path without query and sends the query', async () => {
-  const calls = [];
+test('threadSigned signs the path without query and sends the query', async () => {  const calls = [];
   const previousWindow = globalThis.window;
   const previousFetch = globalThis.fetch;
   globalThis.window = { localStorage: { getItem: () => 'jwt' }, dispatchEvent() {} };
@@ -177,6 +176,50 @@ test('threadSigned signs the path without query and sends the query', async () =
       'GET',
       '/api/messages/peer1',
       await sha256Hex(''),
+      String(headers['x-cipher-timestamp']),
+      headers['x-cipher-nonce']
+    );
+    assert.equal(await verifyCanonical(signKeys.publicKey, signed, headers['x-cipher-signature']), true);
+  } finally {
+    globalThis.window = previousWindow;
+    globalThis.fetch = previousFetch;
+    if (previousWindow === undefined) delete globalThis.window;
+    if (previousFetch === undefined) delete globalThis.fetch;
+  }
+});
+
+test('subscribePush signs a certified device that has no local identity keys', async () => {
+  const calls = [];
+  const previousWindow = globalThis.window;
+  const previousFetch = globalThis.fetch;
+  globalThis.window = { localStorage: { getItem: () => 'jwt' }, dispatchEvent() {} };
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return { ok: true, status: 201, json: async () => ({ ok: true }) };
+  };
+
+  try {
+    const { signKeys } = await generateDeviceKeys();
+    const { api } = await import('../src/lib/api.js');
+    const body = { endpoint: 'https://push.example/x', keys: { p256dh: 'p', auth: 'a' } };
+
+    await api.subscribePush(body, { deviceId: 'd1', signKeys, identityKeys: null });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, '/api/push/subscribe');
+    const { headers } = calls[0].init;
+    assert.equal(headers['x-cipher-device'], 'd1');
+    assert.match(headers['x-cipher-signature'], /^[A-Za-z0-9+/]+=*$/);
+    assert.notEqual(headers['x-cipher-nonce'], '');
+
+    const sent = calls[0].init.body;
+    assert.deepEqual(JSON.parse(sent), body);
+    const signed = canon(
+      'cipher-req-v1',
+      'd1',
+      'POST',
+      '/api/push/subscribe',
+      await sha256Hex(sent),
       String(headers['x-cipher-timestamp']),
       headers['x-cipher-nonce']
     );

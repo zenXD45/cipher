@@ -132,10 +132,11 @@ export const api = {
   invites: () => request('/api/invites'),
   revokeInvite: (id) => request(`/api/invites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   pushPublicKey: () => request('/api/push/public-key'),
-  // Identity accounts must sign push subscribe so the row is device-scoped;
-  // pre-identity accounts keep the legacy unsigned call.
+  // Once this browser has a device, sign push subscribe so the row is
+  // device-scoped. A certified device without the identity bundle still signs;
+  // only pre-identity device state keeps the legacy unsigned call.
   subscribePush: (body, device) => {
-    if (device?.deviceId && device?.signKeys?.privateKey && device?.identityKeys) {
+    if (device?.deviceId && device?.signKeys?.privateKey) {
       return deviceRequest('/api/push/subscribe', {
         method: 'POST',
         body,
