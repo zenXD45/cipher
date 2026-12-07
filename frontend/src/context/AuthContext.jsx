@@ -1,5 +1,7 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { api, setToken, tokenPresent } from '../lib/api.js';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { io } from 'socket.io-client';
+import { api, getToken, setToken, tokenPresent } from '../lib/api.js';
+import { API_BASE } from '../lib/config.js';
 import * as keyStore from '../lib/keyStore.js';
 import { canon } from '../lib/canonical.js';
 import { fingerprint, fromB64, importPrivateKey } from '../lib/crypto.js';
@@ -7,11 +9,21 @@ import {
   buildDeviceCert,
   buildDeviceList,
   buildRoleCert,
+  deviceFingerprint,
   generateDeviceKeys,
   generateIdentityKeys,
   verifyCanonical,
   verifyDeviceList
 } from '../lib/deviceCrypto.js';
+import {
+  createEcdhPair,
+  decryptIdentityBundle,
+  deriveEcdhSecret,
+  encryptIdentityBundle,
+  pairingCode,
+  signKeyAck
+} from '../lib/pairing.js';
+import { signSocketHandshake } from '../lib/requestSigning.js';
 
 const AuthContext = createContext(null);
 
@@ -148,12 +160,40 @@ function withSettings(storedUser) {
   };
 }
 
+function deviceCredentials(state) {
+  return { deviceId: state.deviceId, signPrivateKey: state.signKeys.privateKey };
+}
+
+// Device-list rows are rebuilt explicitly so an unexpected field cannot ride
+// into the MSK-signed statement from the previous one.
+function listRow(device) {
+  return {
+    deviceId: device.deviceId,
+    messageFingerprint: device.messageFingerprint,
+    signFingerprint: device.signFingerprint,
+    status: device.status,
+    certifiedEpoch: device.certifiedEpoch
+  };
+}
+
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [ready, setReady] = useState(false);
   const [ownKeys, setOwnKeys] = useState(null);
   const [deviceState, setDeviceStateValue] = useState(null);
   const [authError, setAuthError] = useState(null);
+  const [pairingDelivered, setPairingDelivered] = useState(null);
+  const [pairingError, setPairingError] = useState(null);
+
+  // Read by socket/async handlers that outlive a render. Ephemeral ECDH
+  // private keys live only in this ref; nothing here is persisted or logged.
+  const deviceStateRef = useRef(null);
+  const userRef = useRef(null);
+  const pairingSessions = useRef(new Map());
+  const pairingSocket = useRef(null);
+  const pairingHandlers = useRef({});
+  deviceStateRef.current = deviceState;
+  userRef.current = user;
 
   const bootstrap = useCallback(async (storedUser, issuedBootstrapToken = null) => {
     const userId = storedUser.id;
@@ -357,6 +397,9 @@ export function AuthProvider({ children }) {
       setUser(null);
       setOwnKeys(null);
       setDeviceStateValue(null);
+      pairingSocket.current?.disconnect();
+      pairingSocket.current = null;
+      pairingSessions.current.clear();
       setReady(true);
     };
     window.addEventListener('cipher:unauthorized', onUnauth);
@@ -390,18 +433,467 @@ export function AuthProvider({ children }) {
     [bootstrap]
   );
 
+  const closePairing = useCallback(() => {
+    pairingSocket.current?.disconnect();
+    pairingSocket.current = null;
+    pairingSessions.current.clear();
+    setPairingDelivered(null);
+    setPairingError(null);
+  }, []);
+
   const logout = useCallback(() => {
     if (user?.id) forgetBootstrapToken(user.id);
     api.logout().catch(() => {});
+    closePairing();
     setToken(null);
     setUser(null);
     setOwnKeys(null);
     setDeviceStateValue(null);
-  }, [user]);
+  }, [user, closePairing]);
 
   const updateSelf = useCallback((patch) => {
     setUser((u) => (u ? { ...u, ...patch } : u));
   }, []);
+
+  // Own profile + signed list, verified with the identity root it names. Pairing
+  // starts from this trust anchor; nothing the server sends is used unverified.
+  const profileFor = useCallback(async () => {
+    const id = userRef.current?.id;
+    if (!id) throw new Error('You are signed out');
+    const { user: profile } = await api.getUser(id);
+    if (!profile?.identity?.masterSpki) throw new Error('This account has no identity yet');
+    if (!profile.deviceList) throw new Error('This account has no signed device list');
+    const ok = await verifyDeviceList(
+      profile.deviceList.statement,
+      profile.deviceList.signature,
+      profile.identity.masterSpki
+    );
+    if (!ok) throw new Error('The device list signature does not verify');
+    return profile;
+  }, []);
+
+  const receiveIdentityBundle = useCallback(
+    async (payload) => {
+      const state = deviceStateRef.current;
+      const currentUser = userRef.current;
+      if (!state?.deviceId || !currentUser?.id || state.status !== 'pending') return;
+      const { pairId, fromDeviceId, toDeviceId, bundle, signature } = payload || {};
+      if (toDeviceId !== state.deviceId || !bundle?.iv || !bundle?.ciphertext) return;
+
+      const session = pairingSessions.current.get(pairId);
+      if (!session || session.role !== 'new' || session.newDeviceId !== state.deviceId) return;
+      if (fromDeviceId !== session.approverDeviceId) return;
+
+      try {
+        const profile = await profileFor();
+        const list = profile.deviceList;
+        const approver = list.statement.devices.find((d) => d.deviceId === fromDeviceId);
+        if (!approver || approver.status !== 'certified') {
+          throw new Error('The approving device is not certified');
+        }
+        // The code bound this exact approver key; a key swap must abort here.
+        if (approver.signFingerprint !== session.approverSignFingerprint) {
+          throw new Error('The approving device key changed');
+        }
+
+        const decrypted = await decryptIdentityBundle(
+          {
+            secret: session.secret,
+            pairId,
+            newDeviceId: state.deviceId,
+            approverDeviceId: fromDeviceId,
+            masterFingerprint: profile.identity.masterFingerprint,
+            epoch: list.epoch,
+            iv: bundle.iv,
+            ciphertext: bundle.ciphertext,
+            signature
+          },
+          session.approverSignSpki
+        );
+
+        // The bundle identity is authoritative; a server profile that disagrees
+        // with it aborts the transfer instead of overwriting trust.
+        if (decrypted.identityFingerprint !== profile.identity.masterFingerprint) {
+          throw new Error('The identity bundle does not match this account');
+        }
+        if ((await fingerprint(decrypted.identity.master.publicKey)) !== decrypted.identityFingerprint) {
+          throw new Error('The identity bundle is inconsistent');
+        }
+        const selfOk = await verifyCanonical(
+          decrypted.identity.master.publicKey,
+          canon('cipher-role-v1', currentUser.id, 'self-signing', decrypted.identity.selfSigning.publicKey),
+          decrypted.identityCertificates.selfSigningCert
+        );
+        const userOk = await verifyCanonical(
+          decrypted.identity.master.publicKey,
+          canon('cipher-role-v1', currentUser.id, 'user-signing', decrypted.identity.userSigning.publicKey),
+          decrypted.identityCertificates.userSigningCert
+        );
+        if (!selfOk || !userOk) throw new Error('The identity certificates do not verify');
+
+        if (
+          !(await verifyDeviceList(
+            decrypted.deviceList.statement,
+            decrypted.deviceList.signature,
+            decrypted.identity.master.publicKey
+          ))
+        ) {
+          throw new Error('The signed device list does not verify');
+        }
+        const mine = decrypted.deviceList.statement.devices.find((d) => d.deviceId === state.deviceId);
+        if (
+          !mine ||
+          mine.status !== 'certified' ||
+          mine.messageFingerprint !== (await fingerprint(state.messageKeys.publicKey)) ||
+          mine.signFingerprint !== (await fingerprint(state.signKeys.publicKey))
+        ) {
+          throw new Error('The signed device list does not include this device');
+        }
+        if (
+          !(await verifyCanonical(
+            decrypted.identity.selfSigning.publicKey,
+            canon(
+              'cipher-device-v1',
+              currentUser.id,
+              state.deviceId,
+              state.messageKeys.publicKey,
+              state.signKeys.publicKey
+            ),
+            decrypted.deviceCertificate
+          ))
+        ) {
+          throw new Error('The device certificate does not verify');
+        }
+
+        const next = {
+          ...state,
+          status: 'certified',
+          identityKeys: decrypted.identity,
+          identityCertificates: decrypted.identityCertificates,
+          deviceCertificate: decrypted.deviceCertificate,
+          deviceList: decrypted.deviceList,
+          certifiedEpoch: decrypted.deviceList.epoch
+        };
+        await keyStore.setDeviceState(currentUser.id, next);
+        setDeviceStateValue(next);
+        setPairingError(null);
+
+        const ack = await signKeyAck(pairId, state.deviceId, state.signKeys.privateKey);
+        const socket = pairingSocket.current;
+        socket?.emit('device:keys-ack', { pairId, signature: ack });
+        pairingSessions.current.delete(pairId);
+        // Let the ack flush before closing the relay socket.
+        setTimeout(() => {
+          socket?.disconnect();
+          if (pairingSocket.current === socket) pairingSocket.current = null;
+        }, 1000);
+        setPairingDelivered({ pairId, at: Date.now() });
+      } catch (err) {
+        // Never echo key material or a distinguishing failure reason.
+        setPairingError(err.message || 'Could not verify the identity keys');
+      }
+    },
+    [profileFor]
+  );
+
+  const receiveKeyAck = useCallback((payload) => {
+    const state = deviceStateRef.current;
+    if (!state?.deviceId) return;
+    if (payload?.toDeviceId && payload.toDeviceId !== state.deviceId) return;
+    setPairingDelivered({ pairId: payload?.pairId, at: Date.now() });
+  }, []);
+
+  pairingHandlers.current = { receive: receiveIdentityBundle, ack: receiveKeyAck };
+
+  // The key relay is a second, short-lived socket for the pairing session only;
+  // it carries no application traffic and is closed with the flow.
+  const ensurePairingSocket = useCallback(
+    () =>
+      new Promise((resolve, reject) => {
+        const existing = pairingSocket.current;
+        if (existing) {
+          if (existing.connected) return resolve(existing);
+          existing.once('connect', () => resolve(existing));
+          existing.once('connect_error', () => reject(new Error('Could not reach the key relay')));
+          return;
+        }
+
+        const socket = io(API_BASE || window.location.origin, {
+          auth: (callback) => {
+            const token = getToken();
+            const state = deviceStateRef.current;
+            if (!token) return callback({});
+            if (state?.deviceId && state?.signKeys?.privateKey) {
+              signSocketHandshake({
+                deviceId: state.deviceId,
+                token,
+                signPrivateKey: state.signKeys.privateKey
+              })
+                .then((handshake) => callback({ token, ...handshake }))
+                .catch(() => callback({ token }));
+              return;
+            }
+            callback({ token });
+          },
+          transports: ['websocket']
+        });
+        pairingSocket.current = socket;
+        socket.on('device:keys', (payload) => pairingHandlers.current.receive?.(payload));
+        socket.on('device:keys-ack', (payload) => pairingHandlers.current.ack?.(payload));
+        socket.once('connect', () => resolve(socket));
+        socket.once('connect_error', () => reject(new Error('Could not reach the key relay')));
+      }),
+    []
+  );
+
+  const startPairing = useCallback(async (newDeviceId) => {
+    const state = deviceStateRef.current;
+    if (!state?.deviceId || state.status !== 'certified') {
+      throw new Error('Only an approved device can add another device');
+    }
+    const ephemeral = await createEcdhPair();
+    const result = await api.startPairing(
+      newDeviceId,
+      { approverEphPub: ephemeral.publicKey },
+      deviceCredentials(state)
+    );
+    pairingSessions.current.set(result.pairId, {
+      role: 'approver',
+      pairId: result.pairId,
+      newDeviceId,
+      privateKey: ephemeral.privateKey,
+      nonce: result.nonce
+    });
+    ensurePairingSocket().catch(() => {});
+    return result;
+  }, [ensurePairingSocket]);
+
+  const getPairing = useCallback(
+    async (newDeviceId) => {
+      let pairing;
+      try {
+        pairing = await api.getPairing(newDeviceId);
+      } catch (err) {
+        if (err.status === 404) return null;
+        throw err;
+      }
+      const profile = await profileFor();
+      const approver = profile.deviceList.statement.devices.find(
+        (d) => d.deviceId === pairing.approverDeviceId
+      );
+      if (!approver || approver.status !== 'certified') {
+        throw new Error('The approving device is not in the signed device list');
+      }
+      // The signed list pins fingerprints, not SPKIs; take the SPKIs from the
+      // owner's device rows only when they match the signed fingerprints.
+      const { devices } = await api.devices();
+      const approverRow = devices.find((d) => d.deviceId === pairing.approverDeviceId);
+      if (
+        !approverRow ||
+        approverRow.messageFingerprint !== approver.messageFingerprint ||
+        approverRow.signFingerprint !== approver.signFingerprint
+      ) {
+        throw new Error('The approving device keys do not match the signed list');
+      }
+      return {
+        ...pairing,
+        approver: { ...approver, messageSpki: approverRow.messageSpki, signSpki: approverRow.signSpki }
+      };
+    },
+    [profileFor]
+  );
+
+  const joinPairing = useCallback(
+    async (newDeviceId) => {
+      const state = deviceStateRef.current;
+      if (!state?.deviceId || state.deviceId !== newDeviceId) {
+        throw new Error('Only this pending device can join its pairing');
+      }
+      const pairing = await getPairing(newDeviceId);
+      if (!pairing) throw new Error('No pairing request yet');
+
+      const ephemeral = await createEcdhPair();
+      await api.joinPairing(
+        newDeviceId,
+        { pairId: pairing.pairId, newDeviceEphPub: ephemeral.publicKey },
+        deviceCredentials(state)
+      );
+      const secret = await deriveEcdhSecret(ephemeral.privateKey, pairing.approverEphPub);
+      const approverFp = await deviceFingerprint(pairing.approver.messageSpki, pairing.approver.signSpki);
+      const newFp = await deviceFingerprint(state.messageKeys.publicKey, state.signKeys.publicKey);
+      const code = await pairingCode(secret, approverFp, newFp, pairing.nonce, pairing.pairId);
+
+      pairingSessions.current.set(pairing.pairId, {
+        role: 'new',
+        pairId: pairing.pairId,
+        newDeviceId,
+        privateKey: ephemeral.privateKey,
+        secret,
+        nonce: pairing.nonce,
+        approverDeviceId: pairing.approverDeviceId,
+        approverSignSpki: pairing.approver.signSpki,
+        approverSignFingerprint: pairing.approver.signFingerprint,
+        code
+      });
+      ensurePairingSocket().catch(() => {});
+      return {
+        pairId: pairing.pairId,
+        code,
+        approverDeviceId: pairing.approverDeviceId,
+        expiresAt: pairing.expiresAt
+      };
+    },
+    [ensurePairingSocket, getPairing]
+  );
+
+  // Approver side: once the new device joins, derive the same code from the
+  // ephemeral secret; null means there is nothing to show yet.
+  const getApproverCode = useCallback(async (newDeviceId) => {
+    let pairing;
+    try {
+      pairing = await api.getPairing(newDeviceId);
+    } catch (err) {
+      if (err.status === 404 || err.status === 409) return null;
+      throw err;
+    }
+    const session = pairingSessions.current.get(pairing.pairId);
+    if (!session || session.role !== 'approver') return { stale: true };
+    if (!pairing.newDeviceEphPub) return { joined: false };
+    if (!session.secret) {
+      const state = deviceStateRef.current;
+      const { devices } = await api.devices();
+      const target = devices.find((d) => d.deviceId === newDeviceId);
+      if (!target) throw new Error('The new device is no longer waiting');
+      session.secret = await deriveEcdhSecret(session.privateKey, pairing.newDeviceEphPub);
+      session.approverFp = await deviceFingerprint(state.messageKeys.publicKey, state.signKeys.publicKey);
+      session.newFp = await deviceFingerprint(target.messageSpki, target.signSpki);
+      session.code = await pairingCode(
+        session.secret,
+        session.approverFp,
+        session.newFp,
+        pairing.nonce,
+        pairing.pairId
+      );
+    }
+    return { joined: true, code: session.code, pairId: pairing.pairId, expiresAt: pairing.expiresAt };
+  }, []);
+
+  const certifyDevice = useCallback(async ({ newDeviceId, pairId }) => {
+    const state = deviceStateRef.current;
+    const currentUser = userRef.current;
+    if (!state?.identityKeys || state.status !== 'certified' || !currentUser?.id) {
+      throw new Error('Only an approved device can certify another device');
+    }
+    const session = pairingSessions.current.get(pairId);
+    if (!session) throw new Error('This pairing has expired; start again');
+    if (!state.deviceList) throw new Error('No signed device list to extend');
+    if (
+      !(await verifyDeviceList(
+        state.deviceList.statement,
+        state.deviceList.signature,
+        state.identityKeys.master.publicKey
+      ))
+    ) {
+      throw new Error('The signed device list does not verify');
+    }
+    const { devices } = await api.devices();
+    const target = devices.find((d) => d.deviceId === newDeviceId);
+    if (!target || target.status !== 'pending') throw new Error('That device is no longer waiting');
+
+    const previous = state.deviceList.statement;
+    const epoch = previous.epoch + 1;
+    const certificate = await buildDeviceCert(
+      {
+        userId: currentUser.id,
+        deviceId: newDeviceId,
+        messageSpki: target.messageSpki,
+        signSpki: target.signSpki
+      },
+      state.identityKeys.selfSigning.privateKey
+    );
+    const rows = previous.devices
+      .filter((d) => d.deviceId !== newDeviceId)
+      .map(listRow);
+    rows.push({
+      deviceId: newDeviceId,
+      messageFingerprint: target.messageFingerprint,
+      signFingerprint: target.signFingerprint,
+      status: 'certified',
+      certifiedEpoch: epoch
+    });
+    const { statement, signature } = await buildDeviceList(
+      {
+        userId: currentUser.id,
+        epoch,
+        masterFingerprint: previous.masterFingerprint,
+        devices: rows
+      },
+      state.identityKeys.master.privateKey
+    );
+    const result = await api.certifyDevice(
+      newDeviceId,
+      { pairId, certificate, deviceList: statement, statementSignature: signature },
+      deviceCredentials(state)
+    );
+
+    const next = {
+      ...state,
+      deviceList: result.deviceList,
+      certifiedEpoch: result.deviceList.epoch
+    };
+    await keyStore.setDeviceState(currentUser.id, next);
+    setDeviceStateValue(next);
+    session.certified = {
+      certificate,
+      device: result.device,
+      deviceList: result.deviceList
+    };
+    return result;
+  }, []);
+
+  const sendIdentityBundle = useCallback(
+    async ({ newDeviceId, pairId }) => {
+      const state = deviceStateRef.current;
+      const currentUser = userRef.current;
+      if (!state?.identityKeys || !currentUser?.id) throw new Error('You are signed out');
+      const session = pairingSessions.current.get(pairId);
+      if (!session?.secret) throw new Error('This pairing has expired; start again');
+      if (!session.certified) throw new Error('Approve this device before sending the keys');
+
+      const profile = await profileFor();
+      const bundle = {
+        userId: currentUser.id,
+        identityFingerprint: profile.identity.masterFingerprint,
+        identity: state.identityKeys,
+        identityCertificates: {
+          selfSigningCert: profile.identity.selfSigningCert,
+          userSigningCert: profile.identity.userSigningCert
+        },
+        deviceCertificate: session.certified.device?.certificate || session.certified.certificate,
+        deviceList: session.certified.deviceList
+      };
+      const encrypted = await encryptIdentityBundle({
+        secret: session.secret,
+        pairId,
+        newDeviceId,
+        approverDeviceId: state.deviceId,
+        masterFingerprint: profile.identity.masterFingerprint,
+        epoch: session.certified.deviceList.epoch,
+        bundle,
+        signPrivateKey: state.signKeys.privateKey
+      });
+
+      const socket = await ensurePairingSocket();
+      socket.emit('device:keys', {
+        pairId,
+        toDeviceId: newDeviceId,
+        bundle: { iv: encrypted.iv, ciphertext: encrypted.ciphertext },
+        signature: encrypted.signature
+      });
+      return { sent: true };
+    },
+    [ensurePairingSocket, profileFor]
+  );
 
   const refreshDeviceState = useCallback(async () => {
     if (!user?.id || !deviceState?.deviceId) return deviceState;
@@ -453,7 +945,16 @@ export function AuthProvider({ children }) {
       deviceId: deviceState?.deviceId ?? null,
       identityKeys: deviceState?.identityKeys ?? null,
       refreshDeviceState,
-      setDeviceState: updateDeviceState
+      setDeviceState: updateDeviceState,
+      pairingDelivered,
+      pairingError,
+      startPairing,
+      getPairing,
+      joinPairing,
+      getApproverCode,
+      certifyDevice,
+      sendIdentityBundle,
+      closePairing
     }),
     [
       user,
@@ -466,7 +967,16 @@ export function AuthProvider({ children }) {
       updateSelf,
       deviceState,
       refreshDeviceState,
-      updateDeviceState
+      updateDeviceState,
+      pairingDelivered,
+      pairingError,
+      startPairing,
+      getPairing,
+      joinPairing,
+      getApproverCode,
+      certifyDevice,
+      sendIdentityBundle,
+      closePairing
     ]
   );
 
