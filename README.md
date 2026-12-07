@@ -1,12 +1,12 @@
 # Cipher
 
 An invite-only chat app with end-to-end encryption in the browser. Messages are sealed
-twice — once for the sender, once for the recipient — with AES-256-GCM content keys wrapped
-by RSA-OAEP. The server stores opaque ciphertext blobs and never sees a plaintext message.
+with AES-256-GCM content keys wrapped by RSA-OAEP, once per certified device of each
+participant. The server stores opaque ciphertext blobs and never sees a plaintext message.
 
 ## Running
 
-Requirements: Node 20+, MongoDB 6+ (or 7.x, tested against 7.0.14).
+Requirements: Node 22+, MongoDB 6+ (or 7.x, tested against 7.0.14).
 
 ```sh
 # 1. Start MongoDB (any local instance):
@@ -19,6 +19,32 @@ cd backend && cp .env.example .env && npm install && npm run dev
 # 3. Frontend
 cd frontend && npm install && npm run dev   # http://localhost:5173
 ```
+
+## Devices and identity
+
+Each browser is its own device with a message key (RSA-OAEP) and a signing key
+(ECDSA P-256). The account also has a long-term identity (MSK/SSK/USK) that
+contacts verify once.
+
+- **Add a device** — sign in on the new browser, then open Devices on an
+  existing certified device and approve it by comparing the 7-emoji code shown
+  on both screens. The identity bundle moves over an ECDH channel the server
+  cannot read. The new device decrypts messages sent from approval onward; old
+  messages stay sealed to the devices that already had them.
+- **Limits** — 10 certified and 3 pending devices per account. A pending device
+  cannot send, receive copies, or fetch threads until approved.
+- **Revoke** — a device stops receiving new messages immediately; the server
+  also rejects its signed writes. Revocation does not take back identity keys
+  the device already holds, so a suspected compromise needs identity reset.
+- **Reset identity** — requires a fresh password or Google sign-in and gives
+  the account a new identity. Contacts see a key-change warning and must
+  re-verify. There is no recovery phrase or key backup: losing every certified
+  device leaves reset as the only path.
+- `PUT /api/auth/keys` was removed and returns `410`. Legacy accounts migrate
+  on first load by proving possession of their existing key; a fresh account
+  uses the one-time token issued at signup. New messages use the v2 multi-device
+  envelope, while legacy messages remain readable and are labelled as not
+  sender-authenticated.
 
 ## Deploying
 
@@ -33,12 +59,15 @@ database on **MongoDB Atlas (M0)**.
    URL-encode special characters in the password (`@` → `%40`, etc.).
 2. **Render** — New → Blueprint → this repo (`render.yaml` at the root).
    Set `MONGODB_URL` and `SENTRY_DSN`; `JWT_SECRET` is generated. Health
-   check: `/health`.
+   check: `/health`. Optional Google sign-in also needs
+   `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (set both or neither).
 3. **Cloudflare Pages** — Workers & Pages → Create → Pages → Connect to
    Git. Select this repo, set **Root directory: `frontend`**, build
    command `npm run build`, output directory `dist`, and add:
    - `VITE_API_URL=https://<api>.onrender.com` (no trailing slash; baked
      in at build time)
+   - `VITE_GOOGLE_CLIENT_ID` — optional; same client ID as the API's
+     `GOOGLE_CLIENT_ID`, required for Google sign-in and Google re-auth
    - `VITE_SENTRY_DSN` — Sentry **Cipher Web** project DSN
    - `VITE_SENTRY_ENVIRONMENT=production`
    - `VITE_SENTRY_TRACES_SAMPLE_RATE=0.1`
@@ -66,6 +95,11 @@ database on **MongoDB Atlas (M0)**.
 
 Notes:
 
+- **Multi-device rollout order:** deploy the API first, then the frontend
+  build immediately in the same window. The API returns `410` for the removed
+  `PUT /api/auth/keys`, and the pending-device gate means an old frontend
+  cannot complete a new signup. Existing sessions keep working during the
+  window.
 - Render free instances sleep after ~15 min idle; the first request wakes
   them (30–50 s). Socket.IO reconnects on its own.
 - Cloudflare Pages preview and Vercel preview URLs are not allowlisted —
@@ -93,6 +127,17 @@ Notifications are intentionally generic (“Cipher — New sealed message”).
 The service worker is served from `frontend/public/sw.js`; redeploy the
 frontend (Cloudflare Pages/Vercel) after changing it. Notification permission
 is requested only when the user turns the toggle on in Settings.
+
+### Google sign-in (optional)
+
+Set the same OAuth client ID in both places:
+
+- API: `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (both or neither)
+- Frontend build: `VITE_GOOGLE_CLIENT_ID`
+
+Google accounts need a fresh Google sign-in to reset the identity or delete the
+account. Without these values, password accounts still work and the Google
+button is not shown.
 
 ### Error monitoring (Sentry, optional)
 
@@ -129,26 +174,36 @@ because the DOM can contain decrypted messages. CSP allows Sentry ingest.
 cd backend && npm test          # unit + API tests (uses a local MongoDB test database)
 cd backend && npm run smoke     # end-to-end smoke against a running server
 cd backend && npm run browser:test  # full browser E2E (Chromium)
+cd backend && node scripts/browser-multidevice.js  # pairing, revocation, reset E2E
+cd frontend && npm test         # crypto and signing unit tests
 ```
 
 CI runs the backend suite, smoke, production dependency audit, frontend
-lint/build, and the browser suite on every push and pull request
-(`.github/workflows/ci.yml`). The browser job installs Chrome for Testing;
-no local Chrome setup is needed in CI.
+unit/lint/build, and both browser suites on every push and pull request
+(`.github/workflows/ci.yml`). The browser job starts MongoDB and installs
+Chrome for Testing; no local Chrome setup is needed in CI.
 
 ## Trust model
 
 - Content keys are generated per message and never transmitted; AES-GCM keys live only
   inside the browser's WebCrypto context.
-- The server holds no private keys and stores ciphertext only (`forSender`, `forRecipient`).
+- The server holds no private keys and stores ciphertext only. A v2 message carries
+  one wrapped copy per certified device of the sender and recipient.
 - New messages are AES-GCM-authenticated with additional data binding the sender, recipient,
-  recipient key id and a random per-message nonce, so the server cannot silently re-attribute
-  or alter a stored message. Legacy messages without a nonce are readable but not sender-bound.
-- Each account holds an RSA-OAEP keypair in IndexedDB under `keyPair:<userId>`.
-  A different browser/device is a different identity and shows
-  "encrypted for a different device" instead of plaintext.
+  recipient device, and a random per-message nonce; the sender's device also signs the whole
+  message and carries an SSK-issued device certificate. Legacy messages without a nonce are
+  readable but not sender-bound.
+- Each account has an identity (MSK/SSK/USK, ECDSA P-256) that contacts verify. Each browser
+  has its own RSA-OAEP message key and ECDSA signing key in IndexedDB. Any certified device
+  can approve a new one; the identity bundle is transferred over pairing ECDH, never to the
+  server. A device the user has not approved is pending and gets no message copies or
+  ciphertext.
+- Devices, the signature chain, and the signed device list are verified on read and before
+  send. Device names and last-seen times are server metadata, not proof of identity.
 - Crash reports go to Sentry with request bodies, headers, cookies, query
   strings, user identity, stack-frame locals, and replay disabled. The
   decrypting browser still holds the only copy of the private key.
-- No forward secrecy: message keys are static. Directionality, readability and honesty
-  about crypto state are the point — not rolling session keys.
+- No forward secrecy: message keys are static. Device RSA keys wrap per-message keys, so a
+  compromised device key plus stored ciphertext can decrypt that device's copies.
+  Directionality, readability and honesty about crypto state are the point — not rolling
+  session keys.
