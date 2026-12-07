@@ -562,4 +562,47 @@ describe('socket device handshake and bundle relay', () => {
     assert.equal(reset.status, 200);
     assert.ok(await disconnected, 'identity reset disconnects a pending device socket');
   });
+
+  test('pairing start and join wake the other device without exposing secrets', async (t) => {
+    const app = makeApp();
+    const { port } = await startServer(t, app);
+    const boot = await bootstrapUser(app, `pairsignal${uniq()}`);
+    const target = await seedPending(boot.userId, boot.identityResult, 'Signal target');
+
+    const approverClient = connectClient(t, port, {
+      token: boot.reg.token,
+      ...signSocket(boot.approver, boot.reg.token)
+    });
+    const pendingClient = connectClient(t, port, {
+      token: boot.reg.token,
+      ...signSocket(target, boot.reg.token)
+    });
+    await Promise.all([waitConnect(approverClient), waitConnect(pendingClient)]);
+
+    const pairBody = JSON.stringify({ approverEphPub: spki(genEc().publicKey) });
+    const pairPath = `/api/devices/${target.device.deviceId}/pair`;
+    const startSignal = once(pendingClient, 'device:pair');
+    const start = await request(app)
+      .post(pairPath)
+      .set(auth(boot.reg.token))
+      .set(signRequest(boot.approver, 'POST', pairPath, pairBody))
+      .set('content-type', 'application/json')
+      .send(pairBody);
+    assert.equal(start.status, 201);
+
+    // Exactly the pairId crosses the socket; ephemeral keys stay behind the fetch.
+    assert.deepEqual(await startSignal, { pairId: start.body.pairId });
+
+    const joinBody = JSON.stringify({ pairId: start.body.pairId, newDeviceEphPub: spki(genEc().publicKey) });
+    const joinPath = `/api/devices/${target.device.deviceId}/pair/join`;
+    const joinSignal = once(approverClient, 'device:pair-joined');
+    const join = await request(app)
+      .post(joinPath)
+      .set(auth(boot.reg.token))
+      .set(signRequest(target, 'POST', joinPath, joinBody))
+      .set('content-type', 'application/json')
+      .send(joinBody);
+    assert.equal(join.status, 200);
+    assert.deepEqual(await joinSignal, { pairId: start.body.pairId });
+  });
 });

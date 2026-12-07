@@ -189,23 +189,15 @@ async function run(browser) {
     pageB,
     async () => {
       const el = await pageB.$('.pairing-code');
-      return el ? el.evaluate((node) => node.textContent.trim()) : null;
+      return el ? el.evaluate((node) => node.getAttribute('aria-label')) : null;
     },
     20000,
     'code shown on the new device'
   );
-  const shownCode = await waitFor(
-    pageA,
-    async () => {
-      const el = await pageA.$('[aria-label="Pairing code shown on this device"]');
-      return el ? el.evaluate((node) => node.textContent.trim()) : null;
-    },
-    20000,
-    'code shown on the approving device'
-  );
-  check('both devices derive the same pairing code', newCode === shownCode, `${newCode} != ${shownCode}`);
+  check('new device displays a seven-emoji code', Boolean(newCode), 'no pairing code');
 
-  const emoji = [...newCode];
+  const emoji = newCode.replace('Pairing code: ', '').trim().split(/\s+/);
+  check('pairing code has seven symbols', emoji.length === 7);
   for (let i = 0; i < 7; i++) {
     await pageA.select(`select[aria-label="Code emoji ${i + 1}"]`, emoji[i]);
   }

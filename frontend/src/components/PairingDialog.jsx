@@ -5,17 +5,9 @@ import { api } from '../lib/api.js';
 import { EMOJI } from '../lib/pairing.js';
 import { useAuth } from '../context/AuthContext.jsx';
 
-function EmojiCode({ code, label }) {
-  return (
-    <p className="pairing-code font-serif text-[28px] leading-[1.3]" aria-label={label}>
-      {code.map((emoji, index) => (
-        <span key={index} aria-hidden="true">
-          {emoji}
-        </span>
-      ))}
-    </p>
-  );
-}
+// Fallback only; the join is announced over the socket.
+const FALLBACK_MS = 180000;
+const EMPTY_ENTRY = Array(7).fill('');
 
 export default function PairingDialog({ onClose }) {
   const {
@@ -24,6 +16,8 @@ export default function PairingDialog({ onClose }) {
     certifyDevice,
     sendIdentityBundle,
     pairingDelivered,
+    pairingSignal,
+    openPairingSocket,
     closePairing
   } = useAuth();
   const [devices, setDevices] = useState([]);
@@ -31,7 +25,7 @@ export default function PairingDialog({ onClose }) {
   const [selected, setSelected] = useState('');
   const [pairId, setPairId] = useState('');
   const [code, setCode] = useState(null);
-  const [entry, setEntry] = useState(Array(7).fill(''));
+  const [entry, setEntry] = useState(EMPTY_ENTRY);
   const [phase, setPhase] = useState('idle');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -58,36 +52,46 @@ export default function PairingDialog({ onClose }) {
     };
   }, []);
 
+  // Connect before the user can start, so the join signal is never missed.
+  useEffect(() => {
+    openPairingSocket().catch(() => {});
+  }, [openPairingSocket]);
+
   useEffect(() => () => closePairing(), [closePairing]);
 
-  // Wait for the new device to join, then derive the same code locally.
-  useEffect(() => {
-    if (phase !== 'started' || !pairingRef.current.deviceId) return undefined;
-    let cancelled = false;
-    let timer = null;
-
-    async function tick() {
-      try {
-        const result = await getApproverCode(pairingRef.current.deviceId);
-        if (cancelled) return;
-        if (result?.stale) {
-          setError('This pairing was replaced. Start again.');
-          setPhase('idle');
-          return;
-        }
-        if (result?.joined) setCode(result.code);
-      } catch (err) {
-        if (!cancelled) setError(err.message);
+  const refresh = useCallback(async () => {
+    if (!pairingRef.current.deviceId) return;
+    try {
+      const result = await getApproverCode(pairingRef.current.deviceId);
+      if (result?.stale) {
+        setError('This pairing was replaced. Start again.');
+        setPhase('idle');
+        setCode(null);
+        return;
       }
-      if (!cancelled) timer = setTimeout(tick, 2000);
+      if (result?.joined) {
+        setCode(result.code);
+        // A re-join with a new ephemeral key changes the code; anything already
+        // selected no longer belongs to this session.
+        if (result.changed) setEntry(EMPTY_ENTRY);
+      }
+    } catch (err) {
+      setError(err.message);
     }
+  }, [getApproverCode]);
 
-    tick();
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [phase, getApproverCode]);
+  useEffect(() => {
+    if (pairingSignal?.kind !== 'joined') return;
+    if (pairingSignal.pairId !== pairingRef.current.pairId) return;
+    if (phase !== 'started') return;
+    refresh();
+  }, [pairingSignal, phase, refresh]);
+
+  useEffect(() => {
+    if (phase !== 'started') return undefined;
+    const timer = setInterval(refresh, FALLBACK_MS);
+    return () => clearInterval(timer);
+  }, [phase, refresh]);
 
   useEffect(() => {
     if (pairingDelivered?.pairId && pairingDelivered.pairId === pairingRef.current.pairId) {
@@ -100,24 +104,25 @@ export default function PairingDialog({ onClose }) {
     setBusy(true);
     setError('');
     setCode(null);
-    setEntry(Array(7).fill(''));
+    setEntry(EMPTY_ENTRY);
     try {
       const result = await startPairing(selected);
       pairingRef.current = { pairId: result.pairId, deviceId: selected };
       setPairId(result.pairId);
       setPhase('started');
+      await refresh();
     } catch (err) {
       setError(err.message);
       setPhase('idle');
     } finally {
       setBusy(false);
     }
-  }, [selected, busy, startPairing]);
+  }, [selected, busy, startPairing, refresh]);
 
   const approve = useCallback(async () => {
     if (busy) return;
     if (!code) {
-      setError('Wait for the new device to show its code first.');
+      setError('Wait for the new device to join first.');
       return;
     }
     if (entry.some((value) => !value)) {
@@ -224,15 +229,6 @@ export default function PairingDialog({ onClose }) {
               <p className="mt-4 text-[13px] text-ink-muted" role="status">
                 Waiting for the new device to join…
               </p>
-            ) : null}
-
-            {code ? (
-              <div className="mt-4 rounded-[10px] border border-line-soft bg-surface-raised px-4 py-3">
-                <p className="text-[11px] font-semibold tracking-[0.09em] text-ink-faint uppercase">
-                  Code derived on this device
-                </p>
-                <EmojiCode code={code} label="Pairing code shown on this device" />
-              </div>
             ) : null}
 
             {code && phase === 'started' ? (

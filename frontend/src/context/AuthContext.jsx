@@ -184,6 +184,7 @@ export function AuthProvider({ children }) {
   const [authError, setAuthError] = useState(null);
   const [pairingDelivered, setPairingDelivered] = useState(null);
   const [pairingError, setPairingError] = useState(null);
+  const [pairingSignal, setPairingSignal] = useState(null);
 
   // Read by socket/async handlers that outlive a render. Ephemeral ECDH
   // private keys live only in this ref; nothing here is persisted or logged.
@@ -439,6 +440,7 @@ export function AuthProvider({ children }) {
     pairingSessions.current.clear();
     setPairingDelivered(null);
     setPairingError(null);
+    setPairingSignal(null);
   }, []);
 
   const logout = useCallback(() => {
@@ -600,10 +602,22 @@ export function AuthProvider({ children }) {
     const state = deviceStateRef.current;
     if (!state?.deviceId) return;
     if (payload?.toDeviceId && payload.toDeviceId !== state.deviceId) return;
+    // The bundle is delivered and the pairing is over; drop the approver's
+    // ephemeral key and derived secret.
+    if (payload?.pairId) pairingSessions.current.delete(payload.pairId);
     setPairingDelivered({ pairId: payload?.pairId, at: Date.now() });
   }, []);
 
-  pairingHandlers.current = { receive: receiveIdentityBundle, ack: receiveKeyAck };
+  const receivePairSignal = useCallback((kind, payload) => {
+    if (!payload?.pairId) return;
+    setPairingSignal({ kind, pairId: payload.pairId, at: Date.now() });
+  }, []);
+
+  pairingHandlers.current = {
+    receive: receiveIdentityBundle,
+    ack: receiveKeyAck,
+    signal: receivePairSignal
+  };
 
   // The key relay is a second, short-lived socket for the pairing session only;
   // it carries no application traffic and is closed with the flow.
@@ -640,6 +654,10 @@ export function AuthProvider({ children }) {
         pairingSocket.current = socket;
         socket.on('device:keys', (payload) => pairingHandlers.current.receive?.(payload));
         socket.on('device:keys-ack', (payload) => pairingHandlers.current.ack?.(payload));
+        socket.on('device:pair', (payload) => pairingHandlers.current.signal?.('started', payload));
+        socket.on('device:pair-joined', (payload) =>
+          pairingHandlers.current.signal?.('joined', payload)
+        );
         socket.once('connect', () => resolve(socket));
         socket.once('connect_error', () => reject(new Error('Could not reach the key relay')));
       }),
@@ -657,6 +675,12 @@ export function AuthProvider({ children }) {
       { approverEphPub: ephemeral.publicKey },
       deviceCredentials(state)
     );
+    // A retry replaces the pairing; the old ephemeral key must not linger.
+    for (const [key, existing] of pairingSessions.current) {
+      if (existing.role === 'approver' && existing.newDeviceId === newDeviceId) {
+        pairingSessions.current.delete(key);
+      }
+    }
     pairingSessions.current.set(result.pairId, {
       role: 'approver',
       pairId: result.pairId,
@@ -746,24 +770,34 @@ export function AuthProvider({ children }) {
     [ensurePairingSocket, getPairing]
   );
 
-  // Approver side: once the new device joins, derive the same code from the
-  // ephemeral secret; null means there is nothing to show yet.
+  // Approver side: derive (or re-derive) the code from the joined ephemeral
+  // key. A re-join with a new key changes the code; the caller clears its entry.
   const getApproverCode = useCallback(async (newDeviceId) => {
     let pairing;
     try {
       pairing = await api.getPairing(newDeviceId);
     } catch (err) {
-      if (err.status === 404 || err.status === 409) return null;
+      if (err.status === 404 || err.status === 409) {
+        for (const [key, existing] of pairingSessions.current) {
+          if (existing.role === 'approver' && existing.newDeviceId === newDeviceId) {
+            pairingSessions.current.delete(key);
+          }
+        }
+        return { stale: true };
+      }
       throw err;
     }
     const session = pairingSessions.current.get(pairing.pairId);
     if (!session || session.role !== 'approver') return { stale: true };
     if (!pairing.newDeviceEphPub) return { joined: false };
-    if (!session.secret) {
+
+    const changed = session.newDeviceEphPub !== pairing.newDeviceEphPub;
+    if (changed) {
       const state = deviceStateRef.current;
       const { devices } = await api.devices();
       const target = devices.find((d) => d.deviceId === newDeviceId);
       if (!target) throw new Error('The new device is no longer waiting');
+      session.newDeviceEphPub = pairing.newDeviceEphPub;
       session.secret = await deriveEcdhSecret(session.privateKey, pairing.newDeviceEphPub);
       session.approverFp = await deviceFingerprint(state.messageKeys.publicKey, state.signKeys.publicKey);
       session.newFp = await deviceFingerprint(target.messageSpki, target.signSpki);
@@ -774,8 +808,16 @@ export function AuthProvider({ children }) {
         pairing.nonce,
         pairing.pairId
       );
+      // A code change invalidates anything previously certified for this pair.
+      session.certified = undefined;
     }
-    return { joined: true, code: session.code, pairId: pairing.pairId, expiresAt: pairing.expiresAt };
+    return {
+      joined: true,
+      changed,
+      code: session.code,
+      pairId: pairing.pairId,
+      expiresAt: pairing.expiresAt
+    };
   }, []);
 
   const certifyDevice = useCallback(async ({ newDeviceId, pairId }) => {
@@ -948,6 +990,8 @@ export function AuthProvider({ children }) {
       setDeviceState: updateDeviceState,
       pairingDelivered,
       pairingError,
+      pairingSignal,
+      openPairingSocket: ensurePairingSocket,
       startPairing,
       getPairing,
       joinPairing,
@@ -970,6 +1014,8 @@ export function AuthProvider({ children }) {
       updateDeviceState,
       pairingDelivered,
       pairingError,
+      pairingSignal,
+      ensurePairingSocket,
       startPairing,
       getPairing,
       joinPairing,

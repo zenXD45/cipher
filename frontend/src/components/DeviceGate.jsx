@@ -3,18 +3,31 @@ import Icon from './Icon.jsx';
 import { Button } from './ui/button.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 
+// Fallback only: the socket signals a pairing start, so this is a last resort
+// for a lost connection and must stay well under the server's hourly fetch cap.
+const FALLBACK_MS = 180000;
+
 // Shown on a brand-new browser until an approved device transfers the identity
 // keys. The seven emoji are derived from the ECDH secret; the same code appears
 // on the approving device, and the approver must select it to proceed.
 export default function DeviceGate({ onRequestReset }) {
-  const { deviceId, deviceStatus, getPairing, joinPairing, pairingError } = useAuth();
+  const {
+    deviceId,
+    deviceStatus,
+    getPairing,
+    joinPairing,
+    pairingError,
+    pairingSignal,
+    openPairingSocket
+  } = useAuth();
   const [code, setCode] = useState(null);
   const [phase, setPhase] = useState('waiting');
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   const joinedPair = useRef(null);
+  const syncRef = useRef(null);
 
-  const poll = useCallback(async () => {
+  const sync = useCallback(async () => {
     if (!deviceId) return;
     const pairing = await getPairing(deviceId);
     if (!pairing) {
@@ -31,27 +44,40 @@ export default function DeviceGate({ onRequestReset }) {
     setPhase('joined');
   }, [deviceId, getPairing, joinPairing]);
 
+  syncRef.current = sync;
+
+  // Fetch once on mount (after the relay connects, so an event cannot be
+  // missed during the handshake), then wait for the server's signal.
   useEffect(() => {
     if (!deviceId || deviceStatus === 'certified') return undefined;
     let cancelled = false;
     let timer = null;
 
-    async function tick() {
+    async function run() {
       try {
-        await poll();
+        await syncRef.current?.();
         if (!cancelled) setError('');
       } catch (err) {
         if (!cancelled) setError(err.message || 'Could not finish pairing');
       }
-      if (!cancelled) timer = setTimeout(tick, 3000);
     }
 
-    tick();
+    openPairingSocket()
+      .catch(() => {})
+      .then(() => {
+        if (!cancelled) run();
+      });
+    timer = setInterval(run, FALLBACK_MS);
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      clearInterval(timer);
     };
-  }, [deviceId, deviceStatus, poll, attempt]);
+  }, [deviceId, deviceStatus, openPairingSocket, attempt]);
+
+  useEffect(() => {
+    if (pairingSignal?.kind !== 'started') return;
+    syncRef.current?.().catch((err) => setError(err.message || 'Could not finish pairing'));
+  }, [pairingSignal]);
 
   return (
     <main className="grain flex min-h-[100dvh] items-center justify-center bg-bg px-5 py-12 text-ink">
@@ -83,11 +109,12 @@ export default function DeviceGate({ onRequestReset }) {
               <p className="text-[11px] font-semibold tracking-[0.09em] text-ink-faint uppercase">
                 Your pairing code
               </p>
-              <p className="pairing-code mt-2 font-serif text-[30px] leading-[1.3]" aria-label="Pairing code">
+              <p
+                className="pairing-code mt-2 font-serif text-[30px] leading-[1.3]"
+                aria-label={`Pairing code: ${code.join(' ')}`}
+              >
                 {code.map((emoji, index) => (
-                  <span key={index} aria-hidden="true">
-                    {emoji}
-                  </span>
+                  <span key={index}>{emoji}</span>
                 ))}
               </p>
               <p className="mt-2 text-[13px] leading-[1.5] text-ink-muted" role="status">

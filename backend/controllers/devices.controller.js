@@ -553,6 +553,11 @@ export async function startPairing(req, res) {
     { new: true, upsert: true, setDefaultsOnInsert: true }
   ).lean();
 
+  // Wake the waiting device. Only the pairId travels; eph keys and nonce stay
+  // behind the authenticated fetch.
+  const io = req.app.get('io');
+  io?.to(`device:${target.deviceId}`).emit('device:pair', { pairId });
+
   res.status(201).json({ pairId, nonce, expiresAt: pairing.expiresAt });
 }
 
@@ -607,6 +612,12 @@ export async function joinPairing(req, res) {
   }
 
   await Pairing.updateOne({ _id: pairing._id }, { $set: { newDeviceEphPub } });
+
+  // Tell the named approver to read the joined pairing once. No keys in the
+  // signal; the approver fetches and compares the ephemeral key itself.
+  const io = req.app.get('io');
+  io?.to(`device:${pairing.approverDeviceId}`).emit('device:pair-joined', { pairId: pairing.pairId });
+
   res.json({ ok: true });
 }
 
