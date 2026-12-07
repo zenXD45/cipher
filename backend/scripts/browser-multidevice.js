@@ -1,9 +1,25 @@
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import mongoose from 'mongoose';
 import puppeteer from 'puppeteer-core';
+import { Connection } from '../models/Connection.js';
+import { Device } from '../models/Device.js';
+import { Message } from '../models/Message.js';
+import { User } from '../models/User.js';
+import { fingerprint, sealMessage } from '../../frontend/src/lib/crypto.js';
+import {
+  buildDeviceCert,
+  buildDeviceList,
+  buildRoleCert,
+  generateDeviceKeys,
+  generateIdentityKeys
+} from '../../frontend/src/lib/deviceCrypto.js';
+import { sealMessageV2 } from '../../frontend/src/lib/messageCrypto.js';
+import { safetyNumber } from '../../frontend/src/lib/safetyNumber.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -129,12 +145,211 @@ async function login(page) {
   await page.click('button[type="submit"]');
 }
 
+async function openConversation(page, peerName) {
+  await page.evaluate((name) => {
+    const row = [...document.querySelectorAll('.conv-row')].find((node) =>
+      node.textContent.includes(name)
+    );
+    row?.click();
+  }, peerName);
+  await waitFor(page, () => page.$('.message-list .message-bubble'), 10000, `conversation ${peerName}`);
+}
+
+// Two seeded peers make the display-only message states reachable: one without
+// an identity (legacy / quarantined) and one with a full identity and signed
+// device list (verified + safety number). No backend endpoint can produce those
+// shapes today, so the focused harness writes them straight into the test DB.
+async function seedMessagePeers(dbUrl, aliceId, aliceDevice) {
+  await mongoose.connect(dbUrl, { serverSelectionTimeoutMS: 4000 });
+  const alice = new mongoose.Types.ObjectId(aliceId);
+  const createdAt = (offsetMs) => new Date(Date.now() - offsetMs);
+
+  const legacyPeer = await User.create({
+    username: `peer${suffix}c`,
+    email: `peer${suffix}c@example.com`
+  });
+
+  const verifiedPeer = await User.create({
+    username: `peer${suffix}d`,
+    email: `peer${suffix}d@example.com`
+  });
+  const verifiedId = String(verifiedPeer._id);
+  const identityKeys = await generateIdentityKeys();
+  const deviceKeys = await generateDeviceKeys();
+  const deviceId = randomBytes(16).toString('hex');
+  const masterFingerprint = await fingerprint(identityKeys.master.publicKey);
+  const messageFingerprint = await fingerprint(deviceKeys.messageKeys.publicKey);
+  const signFingerprint = await fingerprint(deviceKeys.signKeys.publicKey);
+  const identity = {
+    masterSpki: identityKeys.master.publicKey,
+    masterFingerprint,
+    selfSigningSpki: identityKeys.selfSigning.publicKey,
+    selfSigningFingerprint: await fingerprint(identityKeys.selfSigning.publicKey),
+    selfSigningCert: await buildRoleCert(
+      'self-signing',
+      identityKeys.selfSigning.publicKey,
+      identityKeys.master.privateKey,
+      verifiedId
+    ),
+    userSigningSpki: identityKeys.userSigning.publicKey,
+    userSigningFingerprint: await fingerprint(identityKeys.userSigning.publicKey),
+    userSigningCert: await buildRoleCert(
+      'user-signing',
+      identityKeys.userSigning.publicKey,
+      identityKeys.master.privateKey,
+      verifiedId
+    )
+  };
+  const certificate = await buildDeviceCert(
+    {
+      userId: verifiedId,
+      deviceId,
+      messageSpki: deviceKeys.messageKeys.publicKey,
+      signSpki: deviceKeys.signKeys.publicKey
+    },
+    identityKeys.selfSigning.privateKey
+  );
+  const { statement, signature } = await buildDeviceList(
+    {
+      userId: verifiedId,
+      epoch: 1,
+      masterFingerprint,
+      devices: [
+        {
+          deviceId,
+          messageFingerprint,
+          signFingerprint,
+          status: 'certified',
+          certifiedEpoch: 1
+        }
+      ]
+    },
+    identityKeys.master.privateKey
+  );
+  await User.updateOne(
+    { _id: verifiedPeer._id },
+    { $set: { identity, deviceList: { statement, signature, epoch: 1 } } }
+  );
+  await Device.create({
+    userId: verifiedPeer._id,
+    deviceId,
+    name: 'Seeded device',
+    messageSpki: deviceKeys.messageKeys.publicKey,
+    messageFingerprint,
+    signSpki: deviceKeys.signKeys.publicKey,
+    signFingerprint,
+    certificate,
+    status: 'certified',
+    certifiedEpoch: 1
+  });
+
+  await Connection.create({ a: alice, b: legacyPeer._id });
+  await Connection.create({ a: alice, b: verifiedPeer._id });
+
+  const recipient = {
+    userId: aliceId,
+    deviceId: aliceDevice.deviceId,
+    messageSpki: aliceDevice.messageSpki,
+    status: 'certified'
+  };
+  const ids = { senderId: String(legacyPeer._id), recipientId: aliceId };
+
+  const legacy = await sealMessage(
+    'Legacy seed message',
+    aliceDevice.messageSpki,
+    aliceDevice.messageSpki,
+    ids
+  );
+  await Message.create({
+    senderId: legacyPeer._id,
+    recipientId: alice,
+    payload: { forSender: legacy.forSender, forRecipient: legacy.forRecipient },
+    keyId: legacy.keyId,
+    nonce: legacy.nonce,
+    createdAt: createdAt(180000)
+  });
+
+  const impostor = await generateDeviceKeys();
+  const impostorDeviceId = randomBytes(16).toString('hex');
+  const quarantine = await sealMessageV2({
+    text: 'Quarantine seed message',
+    senderId: String(legacyPeer._id),
+    recipientId: aliceId,
+    senderDevice: {
+      deviceId: impostorDeviceId,
+      messageSpki: impostor.messageKeys.publicKey,
+      signSpki: impostor.signKeys.publicKey,
+      certificate: 'unverifiable',
+      selfSigningSpki: 'unverifiable',
+      selfSigningCert: 'unverifiable',
+      masterFingerprint: '0'.repeat(64)
+    },
+    devices: [recipient],
+    senderEpoch: 1,
+    recipientEpoch: 1,
+    signPrivateKey: impostor.signKeys.privateKey
+  });
+  await Message.create({
+    senderId: legacyPeer._id,
+    recipientId: alice,
+    payload: quarantine.payload,
+    signature: quarantine.signature,
+    nonce: quarantine.nonce,
+    senderDeviceId: impostorDeviceId,
+    senderEpoch: 1,
+    recipientEpoch: 1,
+    createdAt: createdAt(120000)
+  });
+
+  const senderDevice = {
+    deviceId,
+    messageSpki: deviceKeys.messageKeys.publicKey,
+    signSpki: deviceKeys.signKeys.publicKey,
+    certificate,
+    selfSigningSpki: identityKeys.selfSigning.publicKey,
+    selfSigningCert: identity.selfSigningCert,
+    masterFingerprint
+  };
+  const verified = await sealMessageV2({
+    text: 'Verified seed message',
+    senderId: verifiedId,
+    recipientId: aliceId,
+    senderDevice,
+    devices: [recipient],
+    senderEpoch: 1,
+    recipientEpoch: 1,
+    signPrivateKey: deviceKeys.signKeys.privateKey
+  });
+  await Message.create({
+    senderId: verifiedPeer._id,
+    recipientId: alice,
+    payload: verified.payload,
+    signature: verified.signature,
+    nonce: verified.nonce,
+    senderDeviceId: deviceId,
+    senderDevice,
+    senderEpoch: 1,
+    recipientEpoch: 1,
+    createdAt: createdAt(60000)
+  });
+
+  await mongoose.disconnect();
+  return {
+    legacyName: legacyPeer.username,
+    verifiedName: verifiedPeer.username,
+    verifiedPeerId: verifiedId,
+    masterFingerprint
+  };
+}
+
 let step = 'booting';
+let DB_URL = '';
 
 async function run(browser) {
   const ctxA = await browser.createBrowserContext();
   const pageA = await ctxA.newPage();
   await pageA.setViewport({ width: 1280, height: 900 });
+  pageA.on('pageerror', (err) => console.log('[device error]', err.message));
 
   step = 'sign up the first device';
   await signUp(pageA);
@@ -220,18 +435,213 @@ async function run(browser) {
     'approver ack'
   );
   check('approver sees the key ack', true);
+
+  step = 'device list shows both certified devices';
+  if (await pageA.$('.pairing-dialog')) {
+    await pageA.click('button[aria-label="Close add-device dialog"]');
+    await waitFor(
+      pageA,
+      () => pageA.evaluate(() => !document.querySelector('.pairing-dialog')),
+      4000,
+      'pairing dialog closed'
+    );
+  }
+  await pageA.click('button[aria-label="Settings"]');
+  await waitFor(pageA, () => pageA.$('.devices-panel'), 5000, 'devices panel');
+  const deviceRows = await waitFor(
+    pageA,
+    async () => {
+      const rows = await pageA.$$eval('.device-row', (nodes) =>
+        nodes.map((node) => ({ text: node.innerText, current: node.classList.contains('is-current') }))
+      );
+      return rows.length >= 2 ? rows : null;
+    },
+    10000,
+    'device rows'
+  );
+  check('settings lists both certified devices', deviceRows.length === 2, JSON.stringify(deviceRows));
+  check(
+    'exactly one device is marked as current',
+    deviceRows.filter((row) => row.current).length === 1
+  );
+  check(
+    'device rows show certified status',
+    deviceRows.every((row) => /certified/i.test(row.text)),
+    JSON.stringify(deviceRows)
+  );
+
+  step = 'revoke the other device';
+  await pageA.evaluate(() => {
+    const other = [...document.querySelectorAll('.device-row')].find(
+      (node) => !node.classList.contains('is-current')
+    );
+    other?.querySelector('.device-revoke')?.click();
+  });
+  await waitFor(
+    pageA,
+    () =>
+      pageA.evaluate(() =>
+        [...document.querySelectorAll('.device-row')].some((node) =>
+          /revoked/i.test(node.innerText)
+        )
+      ),
+    15000,
+    'revoked device row'
+  );
+  check('revoking a device shows it as revoked', true);
+
+  step = 'reset identity dialog';
+  await pageA.evaluate(() => {
+    [...document.querySelectorAll('.devices-panel button')]
+      .find((button) => button.textContent.trim() === 'Reset identity')
+      ?.click();
+  });
+  await waitFor(pageA, () => pageA.$('#reset-title'), 5000, 'reset identity dialog');
+  const resetText = await pageA.evaluate(() => document.querySelector('#reset-title')?.closest('[role="dialog"]')?.innerText || '');
+  check('reset dialog is present', Boolean(resetText));
+  check('reset dialog warns contacts must re-verify', /re-verify/i.test(resetText), resetText);
+  check(
+    'reset dialog requires the username typed back',
+    Boolean(await pageA.$('input[name="confirmUsername"]'))
+  );
+  await pageA.keyboard.press('Escape');
+  await waitFor(pageA, () => pageA.evaluate(() => !document.querySelector('#reset-title')), 4000, 'reset dialog closed');
+  await pageA.keyboard.press('Escape');
+  await waitFor(pageA, () => pageA.evaluate(() => !document.querySelector('[role="dialog"]')), 4000, 'settings closed');
+
+  step = 'seed peer message states';
+  const token = await pageA.evaluate(() => localStorage.getItem('cipher:token'));
+  const me = await (await fetch(`${BASE}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } })).json();
+  const ownProfile = await (
+    await fetch(`${BASE}/api/users/${me.user.id}`, { headers: { Authorization: `Bearer ${token}` } })
+  ).json();
+  const ownDevices = await (
+    await fetch(`${BASE}/api/devices`, { headers: { Authorization: `Bearer ${token}` } })
+  ).json();
+  const ownDevice = ownDevices.devices.find((device) => device.status === 'certified');
+  check('a certified device remains available for seeding', Boolean(ownDevice));
+  const seeded = await seedMessagePeers(DB_URL, me.user.id, ownDevice);
+  await pageA.evaluate(
+    ({ userId, peerId }) => {
+      // A pre-upgrade verification entry is keyed by the old activeKey, never
+      // by the account identity.
+      localStorage.setItem(`cipher:verified:${userId}:${peerId}`, 'f'.repeat(64));
+    },
+    { userId: me.user.id, peerId: seeded.verifiedPeerId }
+  );
+  await pageA.reload({ waitUntil: 'domcontentloaded' });
+  await waitFor(pageA, () => pageA.$('.sidebar .wordmark'), 20000, 'sidebar after reload');
+
+  step = 'legacy and quarantined message states';
+  await openConversation(pageA, seeded.legacyName);
+  const legacyThread = await pageA.evaluate(() => document.querySelector('.message-list')?.innerText || '');
+  check(
+    'legacy message is labelled not sender-authenticated',
+    legacyThread.includes('legacy — not sender-authenticated'),
+    legacyThread
+  );
+  check(
+    'quarantined text is not rendered before the reveal',
+    !legacyThread.includes('Quarantine seed message'),
+    legacyThread
+  );
+  check('quarantine offers an explicit reveal', Boolean(await pageA.$('.quarantine-reveal')));
+  await pageA.click('.quarantine-reveal');
+  const revealedThread = await waitFor(
+    pageA,
+    async () => {
+      const text = await pageA.evaluate(() => document.querySelector('.message-list')?.innerText || '');
+      return text.includes('Quarantine seed message') ? text : null;
+    },
+    5000,
+    'revealed quarantine text'
+  );
+  check(
+    'revealed quarantine text warns it is unverified',
+    revealedThread.includes('sender could not be verified'),
+    revealedThread
+  );
+
+  step = 'MSK safety number and verified message';
+  await openConversation(pageA, seeded.verifiedName);
+  const verifiedThread = await pageA.evaluate(() => document.querySelector('.message-list')?.innerText || '');
+  check('verified message carries a verified-device badge', verifiedThread.includes('verified device'));
+  await pageA.click('.chat-verify');
+  await waitFor(pageA, () => pageA.$('.safety-dialog .safety-number'), 5000, 'safety dialog');
+  const shownNumber = await pageA.$eval('.safety-number', (node) => node.textContent.trim());
+  const expectedNumber = await safetyNumber(
+    ownProfile.user.identity.masterFingerprint,
+    seeded.masterFingerprint
+  );
+  check('safety number is derived from the two account identities', shownNumber === expectedNumber, `${shownNumber} != ${expectedNumber}`);
+  const safetyText = await pageA.evaluate(() => document.querySelector('.safety-dialog')?.innerText || '');
+  check('safety dialog labels the account identities', /account identity/i.test(safetyText), safetyText);
+  check(
+    'old verification is noted but not carried over',
+    /verified this device before the upgrade/i.test(safetyText) &&
+      (await pageA.$eval('.chat-verify', (node) => node.textContent.trim())) === 'Verify'
+  );
+  await pageA.click('.safety-dialog button[aria-label="Close"]');
+  await waitFor(pageA, () => pageA.evaluate(() => !document.querySelector('.safety-dialog')), 4000, 'safety dialog closed');
+
+  step = 'identity reset applies the fresh device';
+  await pageA.click('button[aria-label="Settings"]');
+  await waitFor(pageA, () => pageA.$('.devices-panel'), 5000, 'devices panel for reset');
+  await pageA.evaluate(() => {
+    [...document.querySelectorAll('.devices-panel button')]
+      .find((button) => button.textContent.trim() === 'Reset identity')
+      ?.click();
+  });
+  await waitFor(pageA, () => pageA.$('#reset-title'), 5000, 'reset dialog');
+  await typeSafely(pageA, 'input[name="resetPassword"]', PASSWORD);
+  await typeSafely(pageA, 'input[name="confirmUsername"]', ALICE);
+  await pageA.click('.reset-confirm');
+  await waitFor(
+    pageA,
+    () => pageA.evaluate(() => !document.querySelector('#reset-title')),
+    20000,
+    'reset complete'
+  );
+  const afterResetRows = await waitFor(
+    pageA,
+    async () => {
+      const rows = await pageA.$$eval('.device-row', (nodes) =>
+        nodes.map((node) => ({ text: node.innerText, current: node.classList.contains('is-current') }))
+      );
+      return rows.some((row) => /revoked/i.test(row.text)) ? rows : null;
+    },
+    15000,
+    'device rows after reset'
+  );
+  check(
+    'reset leaves exactly one certified device',
+    afterResetRows.filter((row) => /certified/i.test(row.text)).length === 1,
+    JSON.stringify(afterResetRows)
+  );
+  check(
+    'reset revokes the other devices',
+    afterResetRows.some((row) => /revoked/i.test(row.text)),
+    JSON.stringify(afterResetRows)
+  );
+  check(
+    'the fresh device is the current certified device after reset',
+    afterResetRows.filter((row) => row.current).length === 1 &&
+      /certified/i.test(afterResetRows.find((row) => row.current).text),
+    JSON.stringify(afterResetRows)
+  );
 }
 
 async function main() {
   API_PORT = await pickPort();
   BASE = `http://localhost:${API_PORT}`;
+  DB_URL = `mongodb://127.0.0.1:27017/cipher_browser_multi_${suffix}`;
   const backend = spawn(process.execPath, ['server.js'], {
     cwd: root,
     env: {
       ...process.env,
       PORT: API_PORT,
       NODE_ENV: 'test',
-      MONGODB_URL: `mongodb://127.0.0.1:27017/cipher_browser_multi_${suffix}`,
+      MONGODB_URL: DB_URL,
       FRONTEND_URL: BASE,
       JWT_SECRET: `browser-multi-secret-${suffix}`,
       VAPID_PUBLIC_KEY: '',

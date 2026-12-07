@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Bell, Lock, XIcon } from 'lucide-react';
+import { Bell, XIcon } from 'lucide-react';
 import { Dialog as DialogPrimitive } from 'radix-ui';
 import {
   Dialog,
@@ -10,11 +10,10 @@ import {
 } from './ui/dialog.jsx';
 import { Button } from './ui/button.jsx';
 import { Input } from './ui/input.jsx';
-import { useAuth, useOwnFingerprint } from '../context/AuthContext.jsx';
+import DevicesPanel from './DevicesPanel.jsx';
+import { useAuth } from '../context/AuthContext.jsx';
 import { useChat } from '../context/ChatContext.jsx';
 import { api, setToken } from '../lib/api.js';
-import * as keyStore from '../lib/keyStore.js';
-import { generateKeyPair } from '../lib/crypto.js';
 import {
   PUSH_BLOCKED,
   PUSH_DISABLED,
@@ -45,7 +44,6 @@ const inputClass = 'h-11 rounded-[9px] border-line-control bg-bg text-ink dark:b
 export default function ProfileModal({ onClose }) {
   const { user, updateSelf, logout, deviceState } = useAuth();
   const { refreshConversations } = useChat();
-  const ownFingerprint = useOwnFingerprint();
   const onCloseRef = useRef(onClose);
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -57,7 +55,6 @@ export default function ProfileModal({ onClose }) {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
-  const [rotating, setRotating] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [passwordBusy, setPasswordBusy] = useState(false);
@@ -248,23 +245,6 @@ export default function ProfileModal({ onClose }) {
     }
   }
 
-  async function rotateKey() {
-    if (rotating || !user) return;
-    setRotating(true);
-    setError('');
-    setNotice('');
-    try {
-      const keys = await generateKeyPair();
-      await keyStore.setUserKey(user.id, keys);
-      await api.storeKey(keys.publicKey);
-      setNotice('Key rotated. New messages use the new key; older ones stay sealed.');
-      window.location.reload();
-    } catch (err) {
-      setError(err.message);
-      setRotating(false);
-    }
-  }
-
   return (
     <Dialog
       open
@@ -392,36 +372,8 @@ export default function ProfileModal({ onClose }) {
               </div>
             </Group>
 
-            <Group title="Encryption key">
-              <div className="rounded-[9px] border border-line bg-bg p-3">
-                <div className="flex items-center justify-between gap-3">
-                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-ink-muted">
-                    <Lock size={12} aria-hidden="true" />
-                    Active key
-                  </span>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={rotateKey}
-                    disabled={rotating}
-                    className="h-7 px-2 text-danger hover:bg-transparent hover:text-danger"
-                  >
-                    {rotating ? 'Rotating…' : 'Rotate key'}
-                  </Button>
-                </div>
-                <p
-                  className="key-fingerprint mt-2 break-all font-mono text-[13px] font-medium leading-[1.7] tracking-[0.05em] tabular-nums text-ink"
-                  aria-label="Your key fingerprint"
-                >
-                  {ownFingerprint ? ownFingerprint.match(/.{1,8}/g).join(' ') : '…'}
-                </p>
-              </div>
-              <p className="text-[12.5px] leading-relaxed text-ink-faint">
-                This fingerprint identifies the public half of your key. Anyone messaging you
-                seals against it; anyone reading your messages needs the private half, which never
-                leaves this device.
-              </p>
+            <Group title="Devices">
+              <DevicesPanel />
             </Group>
 
             <Group title="Notifications">

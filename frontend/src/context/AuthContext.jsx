@@ -181,6 +181,7 @@ export function AuthProvider({ children }) {
   const [ready, setReady] = useState(false);
   const [ownKeys, setOwnKeys] = useState(null);
   const [deviceState, setDeviceStateValue] = useState(null);
+  const [authEpoch, setAuthEpoch] = useState(0);
   const [authError, setAuthError] = useState(null);
   const [pairingDelivered, setPairingDelivered] = useState(null);
   const [pairingError, setPairingError] = useState(null);
@@ -937,6 +938,99 @@ export function AuthProvider({ children }) {
     [ensurePairingSocket, profileFor]
   );
 
+  // Identity reset: fresh identity and fresh device keys (never the old pair),
+  // an epoch-1 list for the new device, and the caller's re-auth proof. The
+  // response token replaces the one that the reset invalidated.
+  const resetIdentity = useCallback(async ({ password, googleCredential } = {}) => {
+    const currentUser = userRef.current;
+    const previous = deviceStateRef.current;
+    if (!currentUser?.id || !previous?.deviceId) throw new Error('You are signed out');
+
+    const identityKeys = await generateIdentityKeys();
+    const deviceKeys = await generateDeviceKeys();
+    const identity = await buildIdentityPayload(currentUser.id, identityKeys);
+    // The device id is already server-issued; only its keys are replaced.
+    const deviceId = previous.deviceId;
+    const certificate = await buildDeviceCert(
+      {
+        userId: currentUser.id,
+        deviceId,
+        messageSpki: deviceKeys.messageKeys.publicKey,
+        signSpki: deviceKeys.signKeys.publicKey
+      },
+      identityKeys.selfSigning.privateKey
+    );
+    const { statement, signature } = await buildDeviceList(
+      {
+        userId: currentUser.id,
+        epoch: 1,
+        masterFingerprint: identity.masterFingerprint,
+        devices: [
+          {
+            deviceId,
+            messageFingerprint: await fingerprint(deviceKeys.messageKeys.publicKey),
+            signFingerprint: await fingerprint(deviceKeys.signKeys.publicKey),
+            status: 'certified',
+            certifiedEpoch: 1
+          }
+        ]
+      },
+      identityKeys.master.privateKey
+    );
+
+    const body = {
+      identity,
+      device: {
+        deviceId,
+        name: deviceName(),
+        messageSpki: deviceKeys.messageKeys.publicKey,
+        signSpki: deviceKeys.signKeys.publicKey,
+        certificate
+      },
+      deviceList: statement,
+      statementSignature: signature
+    };
+    if (password) body.password = password;
+    if (googleCredential) body.googleCredential = googleCredential;
+
+    const result = await api.resetIdentity(body, deviceCredentials(previous));
+    await assertStoredIdentity(currentUser.id, identityKeys, result.identity);
+    if (result.device?.deviceId !== deviceId) {
+      throw new Error('The server registered a different device');
+    }
+    if (
+      !(await verifyDeviceList(
+        result.deviceList.statement,
+        result.deviceList.signature,
+        identityKeys.master.publicKey
+      ))
+    ) {
+      throw new Error('The server device list does not verify');
+    }
+
+    setToken(result.token);
+    forgetBootstrapToken(currentUser.id);
+    const next = {
+      deviceId: result.device.deviceId,
+      status: 'certified',
+      messageKeys: deviceKeys.messageKeys,
+      signKeys: deviceKeys.signKeys,
+      identityKeys,
+      identityCertificates: {
+        selfSigningCert: result.identity.selfSigningCert,
+        userSigningCert: result.identity.userSigningCert
+      },
+      deviceList: result.deviceList,
+      certifiedEpoch: result.deviceList.epoch,
+      deviceCertificate: result.device.certificate ?? null
+    };
+    await keyStore.setDeviceState(currentUser.id, next);
+    setDeviceStateValue(next);
+    setOwnKeys(next.messageKeys);
+    setAuthEpoch((value) => value + 1);
+    return result;
+  }, []);
+
   const refreshDeviceState = useCallback(async () => {
     if (!user?.id || !deviceState?.deviceId) return deviceState;
     const data = await api.devices();
@@ -985,9 +1079,11 @@ export function AuthProvider({ children }) {
       deviceState,
       deviceStatus: deviceState?.status ?? null,
       deviceId: deviceState?.deviceId ?? null,
+      authEpoch,
       identityKeys: deviceState?.identityKeys ?? null,
       refreshDeviceState,
       setDeviceState: updateDeviceState,
+      resetIdentity,
       pairingDelivered,
       pairingError,
       pairingSignal,
@@ -1010,8 +1106,10 @@ export function AuthProvider({ children }) {
       logout,
       updateSelf,
       deviceState,
+      authEpoch,
       refreshDeviceState,
       updateDeviceState,
+      resetIdentity,
       pairingDelivered,
       pairingError,
       pairingSignal,

@@ -1,18 +1,33 @@
 import { useEffect, useRef, useState } from 'react';
-import { Ban, Fingerprint, Pencil, UserMinus } from 'lucide-react';
+import { Ban, Fingerprint, Pencil, ShieldCheck, UserMinus } from 'lucide-react';
 import Avatar from './Avatar.jsx';
 import Icon from './Icon.jsx';
 import NicknameDialog from './NicknameDialog.jsx';
 import { Button } from './ui/button.jsx';
 import { Textarea } from './ui/textarea.jsx';
 import { useAliases } from '../context/AliasContext.jsx';
-import { useAuth } from '../context/AuthContext.jsx';
 import { useChat } from '../context/ChatContext.jsx';
 import SafetyNumberDialog from './SafetyNumberDialog.jsx';
 import { api } from '../lib/api.js';
-import { MAX_MESSAGE_CHARS, buildAad, openMessage } from '../lib/crypto.js';
+import { MAX_MESSAGE_CHARS } from '../lib/crypto.js';
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
+
+const STATE_LABEL = {
+  verified: 'verified device',
+  'device-removed': 'device removed',
+  'previous-identity': 'sent under a previous identity',
+  'legacy-unauthenticated': 'legacy — not sender-authenticated',
+  'legacy-device-verified': 'legacy, device-verified',
+  quarantine: 'sender could not be verified'
+};
+
+const LOCKED_LABEL = {
+  'different-device': 'encrypted for a different device',
+  'missing-copy': 'encrypted for a different device',
+  'no-key': 'encrypted for a different device',
+  malformed: 'this message could not be read'
+};
 
 function timeLabel(value) {
   const date = new Date(value);
@@ -44,43 +59,29 @@ function groupRuns(messages) {
   });
 }
 
-function MessageRow({ message, privateKey, group, follows, index }) {
-  const { user } = useAuth();
-  const { peer } = useChat();
+function MessageRow({ message, group, follows, index }) {
+  const { readMessage } = useChat();
   const [dossierOpen, setDossierOpen] = useState(false);
   const [body, setBody] = useState(null);
-
-  // Thread docs omit participant ids, so infer them from direction when absent.
-  const senderId = message.senderId || (message.mine ? user?.id : peer?.id);
-  const recipientId = message.recipientId || (message.mine ? peer?.id : user?.id);
-  const aad =
-    message.nonce && message.keyId
-      ? buildAad({ senderId, recipientId, keyId: message.keyId, nonce: message.nonce })
-      : null;
+  const [revealed, setRevealed] = useState(false);
 
   useEffect(() => {
     let active = true;
     setBody(null);
-    if (!privateKey) {
-      setBody({ locked: 'no-key' });
-      return undefined;
-    }
-    const copy = message.mine ? message.payload?.forSender : message.payload?.forRecipient;
-    openMessage(copy, privateKey, aad).then((result) => {
+    setRevealed(false);
+    readMessage(message).then((result) => {
       if (active) setBody(result);
     });
     return () => {
       active = false;
     };
-  }, [message, privateKey, aad]);
+  }, [message, readMessage]);
 
-  const preview =
-    body?.text ??
-    (body?.locked === 'different-device'
-      ? 'encrypted for a different device'
-      : body?.locked === 'no-key'
-        ? 'encrypted for a different device'
-        : 'decrypting…');
+  const quarantined = body?.state === 'quarantine';
+  const text = body?.text ?? null;
+  const showText = Boolean(text) && (!quarantined || revealed);
+  const lockedText = body?.locked ? LOCKED_LABEL[body.locked] ?? 'this message could not be read' : null;
+  const stateLabel = showText ? STATE_LABEL[body?.state] : null;
 
   const bubbleClass = [
     'message-bubble relative max-w-[86%] min-[861px]:max-w-[min(72%,540px)] rounded-[14px] border px-[14px] py-[11px] shadow-none animate-bubble-in [animation-delay:calc(var(--i,0)*var(--stagger))]',
@@ -97,17 +98,50 @@ function MessageRow({ message, privateKey, group, follows, index }) {
     <article
       className={bubbleClass}
       data-group={group}
+      data-authenticity={body?.state ?? (body?.locked ? 'locked' : 'pending')}
       aria-label={message.mine ? 'You' : 'Them'}
       style={index < 4 ? { '--i': index } : undefined}
     >
-      <div className="bubble-text whitespace-pre-wrap break-words font-serif text-[16.5px] leading-[1.55]">
-        {preview}
-      </div>
+      {showText ? (
+        <div className="bubble-text whitespace-pre-wrap break-words font-serif text-[16.5px] leading-[1.55]">
+          {text}
+        </div>
+      ) : null}
+      {!showText && !quarantined ? (
+        <div className="bubble-text whitespace-pre-wrap break-words font-serif text-[16.5px] leading-[1.55]">
+          {lockedText ?? 'decrypting…'}
+        </div>
+      ) : null}
+      {quarantined && !revealed ? (
+        <div className="message-quarantine">
+          <p className="text-[13px] leading-[1.45] text-ink-muted">
+            This message cannot be attributed to a device this browser trusts.
+          </p>
+          <button
+            type="button"
+            className="quarantine-reveal mt-2 text-[12.5px] font-semibold text-danger underline underline-offset-[3px]"
+            onClick={() => setRevealed(true)}
+          >
+            sender could not be verified — show anyway
+          </button>
+        </div>
+      ) : null}
+      {stateLabel ? (
+        <p
+          className={`message-state mt-1.5 inline-flex items-center gap-1 text-[11.5px] ${
+            body.state === 'verified' ? 'text-accent-text' : 'text-ink-faint'
+          }`}
+          data-state={body.state}
+        >
+          {body.state === 'verified' ? <ShieldCheck size={11} aria-hidden="true" /> : null}
+          {stateLabel}
+        </p>
+      ) : null}
       <footer className="bubble-meta mt-[6px] flex flex-nowrap items-center gap-2 whitespace-nowrap text-[11.5px] leading-[1.3] text-ink-faint tabular">
         <time className="message-time" dateTime={new Date(message.createdAt).toISOString()}>
           {timeLabel(message.createdAt)}
         </time>
-        {body?.text ? (
+        {showText ? (
           <span className="inline-flex items-center text-accent-text" title="Decrypted in browser">
             <Icon name="lock" size={11} strokeWidth={2} />
             <span className="sr-only">Decrypted in browser</span>
@@ -154,7 +188,8 @@ function MessageRow({ message, privateKey, group, follows, index }) {
           <div>
             <dt className="shrink-0 whitespace-nowrap font-semibold text-ink-faint">Authenticity</dt>
             <dd className="min-w-0 text-right text-ink-muted">
-              {message.nonce ? 'sender-bound (AAD)' : 'legacy — not sender-bound'}
+              {STATE_LABEL[body?.state] ??
+                (message.nonce ? 'sender-bound (AAD)' : 'legacy — not sender-bound')}
             </dd>
           </div>
           <div>
@@ -171,7 +206,6 @@ function MessageRow({ message, privateKey, group, follows, index }) {
 }
 
 export default function ChatWindow() {
-  const { ownKeys } = useAuth();
   const { resolve, setAlias, clearAlias } = useAliases();
   const {
     peer,
@@ -183,11 +217,13 @@ export default function ChatWindow() {
     loadError,
     keyWarning,
     peerVerified,
+    legacyVerified,
     closePeer,
     loadOlder,
     send,
     emitTyping,
     markVerified,
+    acceptPeerIdentity,
     refreshConversations
   } = useChat();
 
@@ -392,7 +428,6 @@ export default function ChatWindow() {
             <MessageRow
               key={message.id}
               message={message}
-              privateKey={ownKeys?.privateKey}
               group={group}
               follows={follows}
               index={index}
@@ -419,6 +454,17 @@ export default function ChatWindow() {
           >
             Verify
           </Button>
+          {keyWarning?.reason ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="key-warning-accept h-7 shrink-0 self-start rounded-[7px] border-danger-soft bg-transparent px-2.5 text-[11.5px] font-semibold text-danger hover:bg-transparent hover:text-danger sm:self-auto"
+              onClick={() => acceptPeerIdentity()}
+            >
+              Accept the change
+            </Button>
+          ) : null}
         </div>
       ) : null}
 
@@ -480,6 +526,7 @@ export default function ChatWindow() {
         <SafetyNumberDialog
           peer={peer}
           verified={peerVerified}
+          legacyVerified={legacyVerified}
           onVerify={markVerified}
           onClose={() => setVerifyOpen(false)}
         />

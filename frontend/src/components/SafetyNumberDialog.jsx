@@ -9,28 +9,44 @@ import {
   DialogTitle
 } from './ui/dialog.jsx';
 import { Button } from './ui/button.jsx';
-import { useOwnFingerprint } from '../context/AuthContext.jsx';
+import { useAuth } from '../context/AuthContext.jsx';
+import { fingerprint } from '../lib/crypto.js';
 import { safetyNumber } from '../lib/safetyNumber.js';
 
 function groupedFingerprint(value) {
   return value ? value.match(/.{1,8}/g).join(' ') : '…';
 }
 
-export default function SafetyNumberDialog({ peer, verified, onVerify, onClose }) {
-  const ownFingerprint = useOwnFingerprint();
+export default function SafetyNumberDialog({ peer, verified, legacyVerified, onVerify, onClose }) {
+  const { identityKeys } = useAuth();
+  const [ownFingerprint, setOwnFingerprint] = useState('');
   const [number, setNumber] = useState('');
+  const peerFingerprint = peer?.identity?.masterFingerprint || '';
 
   useEffect(() => {
     let active = true;
-    if (ownFingerprint && peer?.fingerprint) {
-      safetyNumber(ownFingerprint, peer.fingerprint).then((value) => {
+    const spki = identityKeys?.master?.publicKey;
+    if (!spki) return undefined;
+    fingerprint(spki).then((value) => {
+      if (active) setOwnFingerprint(value);
+    });
+    return () => {
+      active = false;
+    };
+  }, [identityKeys?.master?.publicKey]);
+
+  useEffect(() => {
+    let active = true;
+    setNumber('');
+    if (ownFingerprint && peerFingerprint) {
+      safetyNumber(ownFingerprint, peerFingerprint).then((value) => {
         if (active) setNumber(value);
       });
     }
     return () => {
       active = false;
     };
-  }, [ownFingerprint, peer?.fingerprint]);
+  }, [ownFingerprint, peerFingerprint]);
 
   return (
     <Dialog
@@ -70,7 +86,8 @@ export default function SafetyNumberDialog({ peer, verified, onVerify, onClose }
           <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">
             <p className="text-[13px] leading-relaxed text-ink-muted">
               Compare this number with {peer.username} in person or over another trusted
-              channel. If it matches, no one is intercepting this conversation.
+              channel. It is derived from both account identities, so adding or removing a device
+              does not change it. If it matches, no one is intercepting this conversation.
             </p>
 
             <div className="rounded-[9px] border border-line bg-bg p-4 text-center">
@@ -78,14 +95,21 @@ export default function SafetyNumberDialog({ peer, verified, onVerify, onClose }
                 className="safety-number font-mono text-[15px] font-semibold leading-[1.9] tracking-[0.08em] tabular-nums text-ink"
                 aria-label="Safety number"
               >
-                {number || 'Computing…'}
+                {number || (peerFingerprint ? 'Computing…' : 'Not available yet')}
               </p>
             </div>
+
+            {!peerFingerprint ? (
+              <p className="text-[12.5px] leading-relaxed text-ink-faint" role="status">
+                {peer.username} has not set up an account identity yet. Verify once they upgrade
+                to the current version.
+              </p>
+            ) : null}
 
             <div className="space-y-3">
               <div>
                 <p className="text-[11px] font-[650] uppercase tracking-[0.09em] text-ink-faint">
-                  Your key
+                  Your account identity
                 </p>
                 <p className="safety-fingerprint mt-1 break-all font-mono text-[11.5px] leading-[1.7] tracking-[0.04em] text-ink-muted">
                   {groupedFingerprint(ownFingerprint)}
@@ -93,13 +117,24 @@ export default function SafetyNumberDialog({ peer, verified, onVerify, onClose }
               </div>
               <div>
                 <p className="text-[11px] font-[650] uppercase tracking-[0.09em] text-ink-faint">
-                  {peer.username}&rsquo;s key
+                  {peer.username}&rsquo;s account identity
                 </p>
                 <p className="safety-fingerprint mt-1 break-all font-mono text-[11.5px] leading-[1.7] tracking-[0.04em] text-ink-muted">
-                  {groupedFingerprint(peer.fingerprint)}
+                  {groupedFingerprint(peerFingerprint)}
                 </p>
               </div>
             </div>
+
+            {legacyVerified ? (
+              <p
+                className="legacy-verification rounded-[9px] border border-line-soft px-3 py-2 text-[12.5px] leading-relaxed text-ink-muted"
+                role="note"
+              >
+                You verified this device before the upgrade. That verification does not carry
+                over — compare and confirm the safety number above to verify {peer.username}
+                &rsquo;s account identity.
+              </p>
+            ) : null}
 
             {verified ? (
               <p

@@ -91,6 +91,17 @@ function localVerified(userId, peerId, pin) {
   }
 }
 
+// A pre-upgrade verification entry was keyed by the old activeKey fingerprint.
+// It is shown as history only and can never mark the account identity verified.
+function legacyVerification(userId, peerId, pin) {
+  try {
+    const old = localStorage.getItem(peerStorageKey('verified', userId, peerId));
+    return Boolean(old) && old !== pin?.masterFingerprint;
+  } catch {
+    return false;
+  }
+}
+
 function noticeFor(decision) {
   if (decision.action !== 'notify') return null;
   return decision.reason === 'device-added'
@@ -173,7 +184,7 @@ async function buildSenderChain(state, userId) {  if (!state?.deviceId || !state
 }
 
 export function ChatProvider({ children }) {
-  const { user, deviceState, setDeviceState } = useAuth();
+  const { user, deviceState, setDeviceState, authEpoch } = useAuth();
   const [conversations, setConversations] = useState([]);
   const [selectedPeerId, setSelectedPeerId] = useState(null);
   const [peer, setPeer] = useState(null);
@@ -185,6 +196,7 @@ export function ChatProvider({ children }) {
   const [loadError, setLoadError] = useState(null);
   const [keyWarning, setKeyWarning] = useState(null);
   const [peerVerified, setPeerVerified] = useState(false);
+  const [legacyVerified, setLegacyVerified] = useState(false);
   const [peerNotice, setPeerNotice] = useState(null);
   const [deviceListError, setDeviceListError] = useState(null);
   const [socketEpoch, setSocketEpoch] = useState(0);
@@ -503,6 +515,9 @@ export function ChatProvider({ children }) {
         };
       });
       setPeerVerified(trust.verified);
+      setLegacyVerified(
+        trust.identity ? legacyVerification(userRef.current?.id, profile.id, trust.pin) : false
+      );
       setKeyWarning(trustWarning(trust));
     },
     [trustWarning]
@@ -559,6 +574,9 @@ export function ChatProvider({ children }) {
         });
         setPeerNotice(trust.notice);
         setPeerVerified(trust.identity ? verified : Boolean(legacyKey.verified));
+        setLegacyVerified(
+          trust.identity ? legacyVerification(userRef.current?.id, peerId, trust.pin) : false
+        );
         setKeyWarning(
           trustWarning(trust) ??
             (legacyKey.warning ? { fingerprint: legacyKey.fingerprint } : null)
@@ -585,6 +603,7 @@ export function ChatProvider({ children }) {
     setLoadError(null);
     setKeyWarning(null);
     setPeerVerified(false);
+    setLegacyVerified(false);
     setPeerNotice(null);
     peerPinRef.current = null;
     peerDeviceKeysRef.current = new Map();
@@ -658,6 +677,7 @@ export function ChatProvider({ children }) {
       }
       setPeerVerified(true);
       setKeyWarning(null);
+      setLegacyVerified(false);
       return;
     }
     if (!user || !peer?.fingerprint) return;
@@ -665,6 +685,7 @@ export function ChatProvider({ children }) {
     localStorage.removeItem(peerStorageKey('key-change', user.id, peer.id));
     setPeerVerified(true);
     setKeyWarning(null);
+    setLegacyVerified(false);
   }, [user, peer]);
 
   const loadOlder = useCallback(async () => {
@@ -895,9 +916,12 @@ export function ChatProvider({ children }) {
       const senderId = message.senderId || (message.mine ? ownId : peerId);
       const recipientId = message.recipientId || (message.mine ? peerId : ownId);
       const ownSender = Boolean(ownId) && String(senderId) === String(ownId);
+      // Thread docs omit participant ids; reattach the inferred ones so the v2
+      // AAD/header can be rebuilt exactly as the sender sealed it.
+      const envelope = { ...message, senderId, recipientId };
 
       if (message.payload?.v === 2) {
-        const opened = await openMessageV2(message, {
+        const opened = await openMessageV2(envelope, {
           myUserId: ownId,
           myDeviceId: state.deviceId,
           privateKey: state.messageKeys.privateKey
@@ -917,7 +941,7 @@ export function ChatProvider({ children }) {
           };
         }
 
-        const verdict = await verifyV2Message(message, verifyPin);
+        const verdict = await verifyV2Message(envelope, verifyPin);
         let display = 'quarantine';
         if (verdict === 'verified') display = 'verified';
         else if (verdict === 'device-removed') display = 'device-removed';
@@ -934,7 +958,7 @@ export function ChatProvider({ children }) {
             display = 'previous-identity';
           }
           if (display !== 'verified' && display !== 'device-removed' && pin?.previousPin) {
-            const previousVerdict = await verifyV2Message(message, messageVerifyPin(pin.previousPin));
+            const previousVerdict = await verifyV2Message(envelope, messageVerifyPin(pin.previousPin));
             if (previousVerdict === 'verified' || previousVerdict === 'device-removed') {
               display = 'previous-identity';
             }
@@ -1156,6 +1180,8 @@ export function ChatProvider({ children }) {
     };
   }, [
     user?.id,
+    deviceState?.deviceId,
+    authEpoch,
     socketEpoch,
     refreshConversations,
     resolvePeerTrust,
@@ -1178,6 +1204,7 @@ export function ChatProvider({ children }) {
       loadError,
       keyWarning,
       peerVerified,
+      legacyVerified,
       peerNotice,
       deviceListError,
       openPeer,
@@ -1202,6 +1229,7 @@ export function ChatProvider({ children }) {
       loadError,
       keyWarning,
       peerVerified,
+      legacyVerified,
       peerNotice,
       deviceListError,
       openPeer,
