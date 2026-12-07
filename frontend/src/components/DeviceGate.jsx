@@ -4,8 +4,9 @@ import { Button } from './ui/button.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 
 // Fallback only: the socket signals a pairing start, so this is a last resort
-// for a lost connection and must stay well under the server's hourly fetch cap.
-const FALLBACK_MS = 180000;
+// for a lost connection. Ten minutes keeps the fallback far below the server's
+// 20 fetches/hour pairing cap even for a gate left open all day.
+const FALLBACK_MS = 600000;
 
 // Shown on a brand-new browser until an approved device transfers the identity
 // keys. The seven emoji are derived from the ECDH secret; the same code appears
