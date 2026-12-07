@@ -6,7 +6,7 @@ import cors from 'cors';
 import { rateLimit } from 'express-rate-limit';
 import config from './config/index.js';
 import { requireAuth, optionalAuth } from './middleware/auth.js';
-import { requireDeviceSignature } from './middleware/deviceAuth.js';
+import { requireDeviceSignature, requireDeviceSignatureIfIdentity } from './middleware/deviceAuth.js';
 import * as auth from './controllers/auth.controller.js';
 import * as users from './controllers/users.controller.js';
 import * as messages from './controllers/messages.controller.js';
@@ -214,6 +214,15 @@ export function createApp(overrides = {}) {
     legacyHeaders: false,
     skip: () => cfg.isTest && !cfg.testRatelimit
   });
+  // Signed thread reads: 60/minute/device once the account has identity.
+  const signedThreadLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: cfg.testRatelimit ? 2 : 60,
+    keyGenerator: (req) => req.get('X-Cipher-Device') || String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: (req) => !req.user?.identity || (cfg.isTest && !cfg.testRatelimit)
+  });
 
   app.use('/api/invites', (_req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -274,6 +283,24 @@ export function createApp(overrides = {}) {
     })
   );
 
+  app.use('/api/messages', (req, res, next) => {
+    const length = Number(req.headers['content-length']);
+    if (Number.isFinite(length) && length > 96 * 1024) {
+      return res.status(413).json({ error: 'Payload too large' });
+    }
+    next();
+  });
+  app.use(
+    '/api/messages',
+    express.json({
+      limit: '96kb',
+      type: ['application/json'],
+      verify: (req, _res, buf) => {
+        req.rawBody = buf;
+      }
+    })
+  );
+
   // Raw envelope forwarder; must be registered before the JSON body parsers.
   app.post('/api/sentry-tunnel', sentryTunnelLimiter, handleSentryTunnel);
 
@@ -318,7 +345,13 @@ export function createApp(overrides = {}) {
   api.delete('/invites/:id', requireAuth, invites.revokeInvite);
 
   api.get('/conversations', requireAuth, messages.listConversations);
-  api.get('/messages/:userId', requireAuth, messages.getThread);
+  api.get(
+    '/messages/:userId',
+    requireAuth,
+    requireDeviceSignatureIfIdentity(),
+    signedThreadLimiter,
+    messages.getThread
+  );
   api.post('/messages/:userId', requireAuth, messages.send);
   api.post('/messages/:id/read', requireAuth, messages.markRead);
 
