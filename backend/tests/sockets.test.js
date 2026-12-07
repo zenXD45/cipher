@@ -33,20 +33,33 @@ function closeServer(server, io) {
   });
 }
 
+// A failed assertion must not leak a listening server or a reconnecting client
+// (and hang the suite): close both from test hooks, not the test body.
+async function startServer(t, app = makeApp()) {
+  const server = http.createServer(app);
+  const io = new Server(server, { cors: { origin: '*' } });
+  app.set('io', io);
+  initSockets(io);
+  const port = await listen(server);
+  t.after(() => closeServer(server, io).catch(() => {}));
+  return { app, io, port };
+}
+
+function connectClient(t, port, auth) {
+  const client = ioc(`http://127.0.0.1:${port}`, { auth });
+  t.after(() => client.close());
+  return client;
+}
+
 describe('sockets', () => {
   before(async () => {
     await connectTestDb();
   });
   after(closeTestDb);
 
-  test('typing relays from one authenticated client to the peer room', async () => {
+  test('typing relays from one authenticated client to the peer room', async (t) => {
     const app = makeApp();
-    app.set('io', undefined);
-    const server = http.createServer(app);
-    const io = new Server(server, { cors: { origin: '*' } });
-    app.set('io', io);
-    initSockets(io);
-    const port = await listen(server);
+    const { port } = await startServer(t, app);
 
     const alice = await signup(app, 'socka');
     const bob = await signup(app, 'sockb');
@@ -55,8 +68,8 @@ describe('sockets', () => {
     // bob must have a key for alice to message him; seed the legacy mirror
     await attachKey(app, bob.token, fakeSpki());
 
-    const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
-    const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
+    const clientA = connectClient(t, port, { token: alice.token });
+    const clientB = connectClient(t, port, { token: bob.token });
     await Promise.all([
       new Promise((r) => clientA.on('connect', r)),
       new Promise((r) => clientB.on('connect', r))
@@ -70,39 +83,30 @@ describe('sockets', () => {
 
     clientA.close();
     clientB.close();
-    await closeServer(server, io);
   });
 
-  test('socket handshake rejects a deleted account', async () => {
+  test('socket handshake rejects a deleted account', async (t) => {
     const app = makeApp();
-    const server = http.createServer(app);
-    const io = new Server(server, { cors: { origin: '*' } });
-    initSockets(io);
-    const port = await listen(server);
+    const { port } = await startServer(t, app);
 
     const alice = await signup(app, 'gonea');
     await User.deleteOne({ _id: alice.user.id });
 
-    const client = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
+    const client = connectClient(t, port, { token: alice.token });
     const error = await new Promise((r) => client.on('connect_error', r));
     assert.equal(error.message, 'Account no longer exists');
     client.close();
-    await new Promise((r) => io.close(r));
-    await new Promise((r) => server.close(r));
   });
 
-  test('typing with an invalid recipient id relays nothing', async () => {
+  test('typing with an invalid recipient id relays nothing', async (t) => {
     const app = makeApp();
-    const server = http.createServer(app);
-    const io = new Server(server, { cors: { origin: '*' } });
-    initSockets(io);
-    const port = await listen(server);
+    const { port } = await startServer(t, app);
 
     const alice = await signup(app, 'sockc');
     const bob = await signup(app, 'sockd');
 
-    const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
-    const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
+    const clientA = connectClient(t, port, { token: alice.token });
+    const clientB = connectClient(t, port, { token: bob.token });
     await Promise.all([
       new Promise((r) => clientA.on('connect', r)),
       new Promise((r) => clientB.on('connect', r))
@@ -116,21 +120,17 @@ describe('sockets', () => {
 
     clientA.close();
     clientB.close();
-    await closeServer(server, io);
   });
 
-  test('typing from an unconnected user is not relayed', async () => {
+  test('typing from an unconnected user is not relayed', async (t) => {
     const app = makeApp();
-    const server = http.createServer(app);
-    const io = new Server(server, { cors: { origin: '*' } });
-    initSockets(io);
-    const port = await listen(server);
+    const { port } = await startServer(t, app);
 
     const alice = await signup(app, 'sockg');
     const bob = await signup(app, 'sockh');
 
-    const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
-    const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
+    const clientA = connectClient(t, port, { token: alice.token });
+    const clientB = connectClient(t, port, { token: bob.token });
     await Promise.all([
       new Promise((r) => clientA.on('connect', r)),
       new Promise((r) => clientB.on('connect', r))
@@ -144,22 +144,18 @@ describe('sockets', () => {
 
     clientA.close();
     clientB.close();
-    await closeServer(server, io);
   });
 
-  test('typing bursts are rate limited to 15 per second', async () => {
+  test('typing bursts are rate limited to 15 per second', async (t) => {
     const app = makeApp();
-    const server = http.createServer(app);
-    const io = new Server(server, { cors: { origin: '*' } });
-    initSockets(io);
-    const port = await listen(server);
+    const { port } = await startServer(t, app);
 
     const alice = await signup(app, 'socke');
     const bob = await signup(app, 'sockf');
     await connectPair(app, alice, bob);
 
-    const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
-    const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
+    const clientA = connectClient(t, port, { token: alice.token });
+    const clientB = connectClient(t, port, { token: bob.token });
     try {
       await Promise.all([
         new Promise((r) => clientA.on('connect', r)),
@@ -191,17 +187,12 @@ describe('sockets', () => {
     } finally {
       clientA.close();
       clientB.close();
-      await closeServer(server, io);
     }
   });
 
-  test('sending a message pushes a live message:new event to both rooms', async () => {
+  test('sending a message pushes a live message:new event to both rooms', async (t) => {
     const app = makeApp();
-    const server = http.createServer(app);
-    const io = new Server(server, { cors: { origin: '*' } });
-    app.set('io', io);
-    initSockets(io);
-    const port = await listen(server);
+    const { port } = await startServer(t, app);
 
     const alice = await signup(app, 'livea');
     const bob = await signup(app, 'liveb');
@@ -209,8 +200,8 @@ describe('sockets', () => {
     const bobSpki = fakeSpki();
     await attachKey(app, bob.token, bobSpki);
 
-    const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
-    const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
+    const clientA = connectClient(t, port, { token: alice.token });
+    const clientB = connectClient(t, port, { token: bob.token });
     await Promise.all([
       new Promise((r) => clientA.on('connect', r)),
       new Promise((r) => clientB.on('connect', r))
@@ -235,30 +226,20 @@ describe('sockets', () => {
     } finally {
       clientA.close();
       clientB.close();
-      await closeServer(server, io);
     }
   });
 
-  test('socket handshake rejects a missing token', async () => {
-    const server = http.createServer(makeApp());
-    const io = new Server(server, { cors: { origin: '*' } });
-    initSockets(io);
-    const port = await listen(server);
-    const client = ioc(`http://127.0.0.1:${port}`, { auth: {} });
+  test('socket handshake rejects a missing token', async (t) => {
+    const { port } = await startServer(t);
+    const client = connectClient(t, port, {});
     const error = await new Promise((r) => client.on('connect_error', r));
     assert.equal(error.message, 'You must be signed in');
     client.close();
-    await new Promise((r) => io.close(r));
-    await new Promise((r) => server.close(r));
   });
 
-  test('device revocation notifies peers once, never strangers, and legacy key upload is gone', async () => {
+  test('device revocation notifies peers once, never strangers, and legacy key upload is gone', async (t) => {
     const app = makeApp();
-    const server = http.createServer(app);
-    const io = new Server(server, { cors: { origin: '*' } });
-    app.set('io', io);
-    initSockets(io);
-    const port = await listen(server);
+    const { port } = await startServer(t, app);
 
     const alice = await signup(app, 'dev-key-a');
     const bob = await signup(app, 'dev-key-b');
@@ -300,8 +281,8 @@ describe('sockets', () => {
     const secondList = makeDeviceList(userId, identityResult, [approver, second], 2);
     await storeStatement(userId, secondList.statement, secondList.signature);
 
-    const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
-    const clientC = ioc(`http://127.0.0.1:${port}`, { auth: { token: stranger.token } });
+    const clientA = connectClient(t, port, { token: alice.token });
+    const clientC = connectClient(t, port, { token: stranger.token });
     await Promise.all([
       new Promise((r) => clientA.on('connect', r)),
       new Promise((r) => clientC.on('connect', r))
@@ -353,25 +334,20 @@ describe('sockets', () => {
     } finally {
       clientA.close();
       clientC.close();
-      await closeServer(server, io);
     }
   });
 
-  test('profile changes reach connected peers but not strangers', async () => {
+  test('profile changes reach connected peers but not strangers', async (t) => {
     const app = makeApp();
-    const server = http.createServer(app);
-    const io = new Server(server, { cors: { origin: '*' } });
-    app.set('io', io);
-    initSockets(io);
-    const port = await listen(server);
+    const { port } = await startServer(t, app);
 
     const alice = await signup(app, 'prof-a');
     const bob = await signup(app, 'prof-b');
     const carol = await signup(app, 'prof-c');
     await connectPair(app, alice, bob);
 
-    const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
-    const clientC = ioc(`http://127.0.0.1:${port}`, { auth: { token: carol.token } });
+    const clientB = connectClient(t, port, { token: bob.token });
+    const clientC = connectClient(t, port, { token: carol.token });
     await Promise.all([
       new Promise((r) => clientB.on('connect', r)),
       new Promise((r) => clientC.on('connect', r))
@@ -398,7 +374,6 @@ describe('sockets', () => {
     } finally {
       clientB.close();
       clientC.close();
-      await closeServer(server, io);
     }
   });
 });

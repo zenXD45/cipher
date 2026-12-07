@@ -432,11 +432,16 @@ export async function resetIdentity(req, res) {
   if (bundle.error) return res.status(400).json({ error: bundle.error });
 
   const { identity, statement, signature, messageFingerprint, signFingerprint } = bundle;
+  const legacyFingerprint = req.user.activeKey?.fingerprint;
+  const reusesLegacyKey =
+    Boolean(legacyFingerprint) &&
+    (messageFingerprint === legacyFingerprint || signFingerprint === legacyFingerprint);
   if (
-    await Device.exists({
+    reusesLegacyKey ||
+    (await Device.exists({
       userId: req.userId,
       $or: [{ messageFingerprint }, { signFingerprint }]
-    })
+    }))
   ) {
     return res.status(409).json({ error: 'Reset device keys must be new' });
   }

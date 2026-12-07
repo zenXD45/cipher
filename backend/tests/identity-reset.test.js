@@ -295,6 +295,27 @@ describe('identity reset and account deletion re-auth', () => {
     assert.equal(await Device.countDocuments({ userId, deviceId: reuse.payload.device.deviceId }), 0);
   });
 
+  test('reset rejects reusing the legacy activeKey', async () => {
+    const reg = await signup(app, `resetlegacy${uniq()}`);
+    const legacySpki = spki(genRsa().publicKey);
+    await User.updateOne(
+      { _id: reg.user.id },
+      { $set: { activeKey: { spki: legacySpki, fingerprint: fingerprintSpki(legacySpki) } } }
+    );
+
+    // Legacy account: no identity and no Device rows, so only the activeKey
+    // mirror can reveal that the key is known.
+    const built = buildReset(reg.user.id, { messageSpki: legacySpki });
+    const res = await resetRequest(reg.token, { password: 'Password-1234', ...built.payload });
+    assert.equal(res.status, 409);
+    assert.match(res.body.error, /new/i);
+
+    const stored = await User.findById(reg.user.id).lean();
+    assert.equal(stored.identity, undefined);
+    assert.equal(stored.activeKey.fingerprint, fingerprintSpki(legacySpki));
+    assert.equal(await Device.countDocuments({ userId: reg.user.id }), 0);
+  });
+
   test('a Google account cannot reset with confirmUsername alone and needs a fresh nonce', async () => {
     const googleId = `google-${uniq()}`;
     const user = await User.create({ username: `guser${uniq()}`, googleId, email: `${uniq()}@example.com` });
