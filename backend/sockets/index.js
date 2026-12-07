@@ -29,6 +29,17 @@ function allowDeviceEvent(userId) {
   return true;
 }
 
+// Pending devices are only in their device room, so a room-scoped disconnect
+// misses them; auth lifecycle events must drop every socket for the user.
+export async function disconnectUserSockets(io, userId) {
+  if (!io) return;
+  const id = String(userId);
+  const sockets = await io.fetchSockets();
+  for (const socket of sockets) {
+    if (String(socket.data.userId) === id) socket.disconnect(true);
+  }
+}
+
 export default function initSockets(io) {
   io.use(async (socket, next) => {
     const auth = socket.handshake.auth || {};
@@ -46,6 +57,7 @@ export default function initSockets(io) {
     if ((payload.tv ?? 0) !== (user.tokenVersion ?? 0)) return next(new Error('Session expired'));
 
     socket.userId = payload.sub;
+    socket.data.userId = payload.sub;
 
     // Legacy accounts (no identity yet) keep the JWT-only handshake and are
     // joined to the owner room only; they can never be addressed per device.
@@ -104,6 +116,7 @@ export default function initSockets(io) {
     if (socket.deviceId) socket.join(`device:${socket.deviceId}`);
 
     socket.on('typing', async ({ to, state } = {}) => {
+      if (socket.data.deviceStatus === 'pending') return;
       if (!to || !state || !mongoose.isValidObjectId(to)) return;
 
       const now = Date.now();

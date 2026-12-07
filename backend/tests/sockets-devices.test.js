@@ -497,4 +497,69 @@ describe('socket device handshake and bundle relay', () => {
     const remaining = await io.in(`device:${second.device.deviceId}`).fetchSockets();
     assert.equal(remaining.length, 0);
   });
+
+  test('logout, password change and identity reset disconnect a pending device socket', async (t) => {
+    const app = makeApp();
+    const { port } = await startServer(t, app);
+    const boot = await bootstrapUser(app, `lifecycle${uniq()}`);
+    const target = await seedPending(boot.userId, boot.identityResult, 'Pending lifecycle');
+
+    const connectPending = async (token) => {
+      const client = connectClient(t, port, { token, ...signSocket(target, token) });
+      await waitConnect(client);
+      return client;
+    };
+
+    // Logout: the pending device is only in its device room.
+    let token = boot.reg.token;
+    let client = await connectPending(token);
+    let disconnected = once(client, 'disconnect');
+    const out = await request(app).post('/api/auth/logout').set(auth(token));
+    assert.equal(out.status, 200);
+    assert.ok(await disconnected, 'logout disconnects a pending device socket');
+    client.close();
+
+    const login = await request(app)
+      .post('/api/auth/login')
+      .send({ username: boot.reg.user.username, password: 'Password-1234' });
+    assert.equal(login.status, 200);
+    token = login.body.token;
+
+    // Password change rotates the token and disconnects again.
+    client = await connectPending(token);
+    disconnected = once(client, 'disconnect');
+    const changed = await request(app)
+      .put('/api/auth/password')
+      .set(auth(token))
+      .send({ currentPassword: 'Password-1234', newPassword: 'New-Password-1234' });
+    assert.equal(changed.status, 200);
+    assert.ok(await disconnected, 'password change disconnects a pending device socket');
+    client.close();
+    token = changed.body.token;
+
+    // Identity reset revokes every device and disconnects every socket.
+    client = await connectPending(token);
+    disconnected = once(client, 'disconnect');
+    const nextIdentity = makeIdentity(boot.userId);
+    const nextDevice = makeDevice(boot.userId, nextIdentity, 'Reset device');
+    const nextList = makeDeviceList(boot.userId, nextIdentity, [nextDevice], 1);
+    const reset = await request(app)
+      .post('/api/identity/reset')
+      .set(auth(token))
+      .send({
+        password: 'New-Password-1234',
+        identity: publicIdentityPayload(nextIdentity.identity),
+        device: {
+          deviceId: nextDevice.device.deviceId,
+          name: 'Reset device',
+          messageSpki: nextDevice.device.messageSpki,
+          signSpki: nextDevice.device.signSpki,
+          certificate: nextDevice.device.certificate
+        },
+        deviceList: nextList.statement,
+        statementSignature: nextList.signature
+      });
+    assert.equal(reset.status, 200);
+    assert.ok(await disconnected, 'identity reset disconnects a pending device socket');
+  });
 });

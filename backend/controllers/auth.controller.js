@@ -3,6 +3,7 @@ import { User } from '../models/User.js';
 import { signToken } from '../utils/token.js';
 import { issueBootstrapToken } from '../utils/bootstrap.js';
 import { verifyGoogleCredential, GoogleAuthError } from '../utils/google.js';
+import { disconnectUserSockets } from '../sockets/index.js';
 
 const BCRYPT_ROUNDS = 10;
 
@@ -190,7 +191,9 @@ export async function googleLogin(req, res) {
 
 export async function logout(req, res) {
   await User.updateOne({ _id: req.userId }, { $inc: { tokenVersion: 1 } });
-  req.app.get('io')?.in(`user:${req.userId}`).disconnectSockets(true);
+  const io = req.app.get('io');
+  io?.in(`user:${req.userId}`).disconnectSockets(true);
+  await disconnectUserSockets(io, req.userId);
   res.json({ ok: true });
 }
 
@@ -210,6 +213,8 @@ export async function changePassword(req, res) {
   const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
   const tokenVersion = (req.user.tokenVersion || 0) + 1;
   await User.updateOne({ _id: req.userId }, { $set: { passwordHash }, $inc: { tokenVersion: 1 } });
-  req.app.get('io')?.in(`user:${req.userId}`).disconnectSockets(true);
+  const io = req.app.get('io');
+  io?.in(`user:${req.userId}`).disconnectSockets(true);
+  await disconnectUserSockets(io, req.userId);
   res.json({ token: signToken(req.userId, tokenVersion) });
 }

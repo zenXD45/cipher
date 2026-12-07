@@ -25,6 +25,7 @@ import { storeStatement, currentStatement, assertOneDelta, DeviceListError } fro
 import { signToken } from '../utils/token.js';
 import { verifyGoogleCredential, GoogleAuthError } from '../utils/google.js';
 import { profilePeers } from './users.controller.js';
+import { disconnectUserSockets } from '../sockets/index.js';
 
 const PENDING_CAP = 3;
 const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
@@ -494,7 +495,9 @@ export async function resetIdentity(req, res) {
     { new: true }
   ).lean();
 
-  req.app.get('io')?.in(`user:${req.userId}`).disconnectSockets(true);
+  const io = req.app.get('io');
+  io?.in(`user:${req.userId}`).disconnectSockets(true);
+  await disconnectUserSockets(io, req.userId);
 
   res.json({
     token: signToken(req.userId, user.tokenVersion),
