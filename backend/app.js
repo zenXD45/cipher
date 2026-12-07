@@ -13,6 +13,7 @@ import * as messages from './controllers/messages.controller.js';
 import * as invites from './controllers/invites.controller.js';
 import * as push from './controllers/push.controller.js';
 import * as devices from './controllers/devices.controller.js';
+import * as verifications from './controllers/verifications.controller.js';
 import { handleSentryTunnel } from './instrument.js';
 
 const staticDir = path.join(config.root, '..', 'frontend', 'dist');
@@ -205,6 +206,14 @@ export function createApp(overrides = {}) {
     legacyHeaders: false,
     skip: () => cfg.isTest && !cfg.testRatelimit
   });
+  const verificationLimiter = rateLimit({
+    windowMs: 60 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 60,
+    keyGenerator: (req) => String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
 
   app.use('/api/invites', (_req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -247,6 +256,23 @@ export function createApp(overrides = {}) {
     next();
   });
   app.use('/api/identity', express.json({ limit: '12kb', type: ['application/json'] }));
+  app.use('/api/verifications', (req, res, next) => {
+    const length = Number(req.headers['content-length']);
+    if (Number.isFinite(length) && length > 2048) {
+      return res.status(413).json({ error: 'Payload too large' });
+    }
+    next();
+  });
+  app.use(
+    '/api/verifications',
+    express.json({
+      limit: '2kb',
+      type: ['application/json'],
+      verify: (req, _res, buf) => {
+        req.rawBody = buf;
+      }
+    })
+  );
 
   // Raw envelope forwarder; must be registered before the JSON body parsers.
   app.post('/api/sentry-tunnel', sentryTunnelLimiter, handleSentryTunnel);
@@ -349,6 +375,14 @@ export function createApp(overrides = {}) {
   api.post('/identity/reauth-challenge', requireAuth, identityChallengeLimiter, devices.createReauthChallenge);
   api.post('/identity/bootstrap', requireAuth, identityBootstrapLimiter, devices.bootstrapIdentity);
   api.post('/identity/reset', requireAuth, identityResetLimiter, devices.resetIdentity);
+  api.get('/verifications', requireAuth, verifications.listVerifications);
+  api.put(
+    '/verifications/:peerId',
+    requireAuth,
+    verificationLimiter,
+    requireDeviceSignature({ allow: ['certified'] }),
+    verifications.putVerification
+  );
 
   app.use('/api', api);
 
