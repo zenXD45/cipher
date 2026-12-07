@@ -221,12 +221,20 @@ async function seedLegacyBrowserKey(page, userId, keys) {
 }
 
 async function openConversation(page, peerName) {
-  await page.evaluate((name) => {
-    const row = [...document.querySelectorAll('.conv-row')].find((node) =>
-      node.textContent.includes(name)
-    );
-    row?.click();
-  }, peerName);
+  await waitFor(
+    page,
+    () =>
+      page.evaluate((name) => {
+        const row = [...document.querySelectorAll('.conv-row')].find((node) =>
+          node.textContent.includes(name)
+        );
+        if (!row) return false;
+        row.click();
+        return true;
+      }, peerName),
+    10000,
+    `conversation ${peerName} row`
+  );
   await waitFor(page, () => page.$('.message-list .message-bubble'), 10000, `conversation ${peerName}`);
 }
 
@@ -413,8 +421,150 @@ async function seedMessagePeers(dbUrl, aliceId, aliceDevice) {
     legacyName: legacyPeer.username,
     verifiedName: verifiedPeer.username,
     verifiedPeerId: verifiedId,
-    masterFingerprint
+    masterFingerprint,
+    // Add a second certified device to the peer with a valid MSK signature so
+    // the client sees a one-delta "device added" notice, not a block.
+    async addDevice(name) {
+      await mongoose.connect(dbUrl, { serverSelectionTimeoutMS: 4000 });
+      try {
+        const peer = await User.findById(verifiedPeer._id).lean();
+        const current = peer.deviceList.statement;
+        const epoch = current.epoch + 1;
+        const keys = await generateDeviceKeys();
+        const newId = randomBytes(16).toString('hex');
+        const newMessageFp = await fingerprint(keys.messageKeys.publicKey);
+        const newSignFp = await fingerprint(keys.signKeys.publicKey);
+        const newCert = await buildDeviceCert(
+          {
+            userId: verifiedId,
+            deviceId: newId,
+            messageSpki: keys.messageKeys.publicKey,
+            signSpki: keys.signKeys.publicKey
+          },
+          identityKeys.selfSigning.privateKey
+        );
+        const rows = current.devices.map((entry) => ({
+          deviceId: entry.deviceId,
+          messageFingerprint: entry.messageFingerprint,
+          signFingerprint: entry.signFingerprint,
+          status: entry.status,
+          certifiedEpoch: entry.certifiedEpoch
+        }));
+        rows.push({
+          deviceId: newId,
+          messageFingerprint: newMessageFp,
+          signFingerprint: newSignFp,
+          status: 'certified',
+          certifiedEpoch: epoch
+        });
+        const built = await buildDeviceList(
+          {
+            userId: verifiedId,
+            epoch,
+            masterFingerprint,
+            devices: rows
+          },
+          identityKeys.master.privateKey
+        );
+        await User.updateOne(
+          { _id: verifiedPeer._id },
+          {
+            $set: {
+              deviceList: { statement: built.statement, signature: built.signature, epoch }
+            }
+          }
+        );
+        await Device.create({
+          userId: verifiedPeer._id,
+          deviceId: newId,
+          name,
+          messageSpki: keys.messageKeys.publicKey,
+          messageFingerprint: newMessageFp,
+          signSpki: keys.signKeys.publicKey,
+          signFingerprint: newSignFp,
+          certificate: newCert,
+          status: 'certified',
+          certifiedEpoch: epoch
+        });
+        return { deviceId: newId, epoch };
+      } finally {
+        await mongoose.disconnect();
+      }
+    }
   };
+}
+
+// A peer with no account identity, plus a legacy message sealed to one specific
+// device. A fresh device whose profile carries no identity must still label the
+// plaintext "legacy — not sender-authenticated".
+async function seedLegacyPeerForDevice(dbUrl, aliceId, deviceId, text) {
+  await mongoose.connect(dbUrl, { serverSelectionTimeoutMS: 4000 });
+  try {
+    const target = await Device.findOne({ userId: aliceId, deviceId }).lean();
+    if (!target) throw new Error('No target device for the legacy seed');
+    const peer = await User.create({
+      username: `peer${suffix}e`,
+      email: `peer${suffix}e@example.com`
+    });
+    await Connection.create({ a: new mongoose.Types.ObjectId(aliceId), b: peer._id });
+    const sender = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const senderSpki = sender.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+    const sealed = await sealMessage(text, senderSpki, target.messageSpki, {
+      senderId: String(peer._id),
+      recipientId: aliceId
+    });
+    await Message.create({
+      senderId: peer._id,
+      recipientId: new mongoose.Types.ObjectId(aliceId),
+      payload: { forSender: sealed.forSender, forRecipient: sealed.forRecipient },
+      keyId: sealed.keyId,
+      nonce: sealed.nonce,
+      createdAt: new Date()
+    });
+    return peer.username;
+  } finally {
+    await mongoose.disconnect();
+  }
+}
+
+async function latestMessageKeys(senderId, recipientId) {
+  await mongoose.connect(DB_URL, { serverSelectionTimeoutMS: 4000 });
+  try {
+    const message = await Message.findOne({ senderId, recipientId })
+      .sort({ createdAt: -1, _id: -1 })
+      .lean();
+    return (message?.payload?.keys ?? []).map((key) => key.deviceId);
+  } finally {
+    await mongoose.disconnect();
+  }
+}
+
+async function peerTrustFields(peerId) {
+  await mongoose.connect(DB_URL, { serverSelectionTimeoutMS: 4000 });
+  try {
+    const peer = await User.findById(peerId).select('identity deviceList').lean();
+    return { identity: peer?.identity ?? null, deviceList: peer?.deviceList ?? null };
+  } finally {
+    await mongoose.disconnect();
+  }
+}
+
+async function setPeerTrustFields(peerId, { identity, deviceList }) {
+  await mongoose.connect(DB_URL, { serverSelectionTimeoutMS: 4000 });
+  try {
+    const set = {};
+    const unset = {};
+    if (identity) set.identity = identity;
+    else unset.identity = 1;
+    if (deviceList) set.deviceList = deviceList;
+    else unset.deviceList = 1;
+    const update = {};
+    if (Object.keys(set).length) update.$set = set;
+    if (Object.keys(unset).length) update.$unset = unset;
+    await User.updateOne({ _id: peerId }, update);
+  } finally {
+    await mongoose.disconnect();
+  }
 }
 
 let step = 'booting';
@@ -589,6 +739,24 @@ async function run(browser) {
 
   await waitFor(pageB, () => pageB.$('.sidebar .wordmark'), 25000, 'new device chat');
   check('new device is certified after the bundle', Boolean(await pageB.$('.sidebar .wordmark')));
+  const bDevice = await pageB.evaluate(async () => {
+    const token = localStorage.getItem('cipher:token');
+    const me = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } }).then(
+      (res) => res.json()
+    );
+    const state = await new Promise((resolve, reject) => {
+      const open = indexedDB.open('cipher-keys', 2);
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const req = db.transaction('keys', 'readonly').objectStore('keys').get(`device:${me.user.id}`);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      };
+    });
+    return { deviceId: state.deviceId, messageSpki: state.messageKeys.publicKey };
+  });
+  check('the new device exposes only its public key for seeding', Boolean(bDevice.deviceId && bDevice.messageSpki));
   await waitFor(
     pageA,
     async () => {
@@ -634,45 +802,6 @@ async function run(browser) {
     'device rows show certified status',
     deviceRows.every((row) => /certified/i.test(row.text)),
     JSON.stringify(deviceRows)
-  );
-
-  step = 'revoke the other device';
-  await pageA.evaluate(() => {
-    const other = [...document.querySelectorAll('.device-row')].find(
-      (node) => !node.classList.contains('is-current')
-    );
-    other?.querySelector('.device-revoke')?.click();
-  });
-  await waitFor(
-    pageA,
-    () =>
-      pageA.evaluate(() =>
-        [...document.querySelectorAll('.device-row')].some((node) =>
-          /revoked/i.test(node.innerText)
-        )
-      ),
-    15000,
-    'revoked device row'
-  );
-  check('revoking a device shows it as revoked', true);
-
-  step = 'a revoked device is shut out of the chat';
-  const removedText = await waitFor(
-    pageB,
-    async () => {
-      const text = await pageB.evaluate(
-        () => document.querySelector('.device-blocked')?.innerText || ''
-      );
-      return /this device was removed/i.test(text) ? text : null;
-    },
-    15000,
-    'revoked device screen'
-  );
-  check('a revoked device sees the removed message', Boolean(removedText));
-  check('a revoked device never sees the chat', !(await pageB.$('.sidebar .wordmark')));
-  check(
-    'the removed screen offers sign-in and reset',
-    /sign in again/i.test(removedText) && /reset identity/i.test(removedText)
   );
 
   step = 'reset identity dialog';
@@ -810,6 +939,227 @@ async function run(browser) {
   await pageA.click('.safety-dialog button[aria-label="Close"]');
   await waitFor(pageA, () => pageA.evaluate(() => !document.querySelector('.safety-dialog')), 4000, 'safety dialog closed');
 
+  step = 'old messages are locked on the new device';
+  await pageB.reload({ waitUntil: 'domcontentloaded' });
+  await waitFor(pageB, () => pageB.$('.sidebar .wordmark'), 20000, 'new device shell before history');
+  await openConversation(pageB, seeded.verifiedName);
+  await waitFor(
+    pageB,
+    () =>
+      pageB.$$eval(
+        '.message-bubble .bubble-text',
+        (nodes) => nodes.length >= 1 && nodes.every((node) => !node.textContent.includes('decrypting'))
+      ),
+    10000,
+    'locked bubbles on the new device'
+  );
+  const oldOnB = await pageB.evaluate(() => ({
+    texts: [...document.querySelectorAll('.message-bubble .bubble-text')].map((node) => node.textContent),
+    html: document.querySelector('.message-list')?.innerHTML || ''
+  }));
+  check('the new device lists the shared history', oldOnB.texts.length >= 1, String(oldOnB.texts.length));
+  check(
+    'every pre-approval message is locked on the new device',
+    oldOnB.texts.every((text) => text.includes('encrypted for a different device')),
+    JSON.stringify(oldOnB.texts)
+  );
+  check(
+    'no pre-approval plaintext reaches the new device',
+    !oldOnB.html.includes('Verified seed message') && !oldOnB.html.includes('Legacy seed message') && !oldOnB.html.includes('Quarantine seed message')
+  );
+
+  step = 'new messages are readable on the new device';
+  const afterApproval = `after approval ${suffix}`;
+  await typeSafely(pageA, 'textarea[name="message"]', afterApproval);
+  await pageA.click('.send-btn');
+  await waitFor(
+    pageA,
+    () =>
+      pageA.evaluate(
+        (text) => [...document.querySelectorAll('.bubble-text')].some((node) => node.textContent.includes(text)),
+        afterApproval
+      ),
+    10000,
+    'sender bubble after approval'
+  );
+  const readOnNewDevice = await waitFor(
+    pageB,
+    () =>
+      pageB.evaluate((text) => {
+        const bubble = [...document.querySelectorAll('.message-bubble')].find((node) =>
+          node.textContent.includes(text)
+        );
+        return bubble ? bubble.dataset.authenticity : null;
+      }, afterApproval),
+    12000,
+    'new message on the new device'
+  );
+  check('a message sent after approval reaches the new device', readOnNewDevice === 'verified', String(readOnNewDevice));
+
+  step = 'legacy label on a fresh device without a peer identity';
+  const freshLegacyName = await seedLegacyPeerForDevice(
+    DB_URL,
+    me.user.id,
+    bDevice.deviceId,
+    `legacy fresh ${suffix}`
+  );
+  await pageB.reload({ waitUntil: 'domcontentloaded' });
+  await waitFor(pageB, () => pageB.$('.sidebar .wordmark'), 20000, 'new device shell before legacy check');
+  await openConversation(pageB, freshLegacyName);
+  await waitFor(
+    pageB,
+    () =>
+      pageB.$$eval(
+        '.message-bubble .bubble-text',
+        (nodes, text) => nodes.some((node) => node.textContent.includes(text)),
+        `legacy fresh ${suffix}`
+      ),
+    10000,
+    'legacy plaintext on the new device'
+  );
+  const freshLegacy = await pageB.evaluate(() => document.querySelector('.message-list')?.innerText || '');
+  check('a legacy message decrypts on a fresh device', freshLegacy.includes(`legacy fresh ${suffix}`), freshLegacy);
+  check(
+    'a legacy message is labelled not sender-authenticated when the profile has no identity',
+    freshLegacy.includes('legacy — not sender-authenticated'),
+    freshLegacy
+  );
+  check('a legacy message is never shown as a verified device', !/verified device/i.test(freshLegacy), freshLegacy);
+
+  step = 'peer adds a device without blocking the sender';
+  const peerAdded = await seeded.addDevice('Seeded second device');
+  check('the peer list advances exactly one epoch', peerAdded.epoch === 2, String(peerAdded.epoch));
+  await pageA.reload({ waitUntil: 'domcontentloaded' });
+  await waitFor(pageA, () => pageA.$('.sidebar .wordmark'), 20000, 'sidebar after peer device add');
+  await openConversation(pageA, seeded.verifiedName);
+  const peerNotice = await waitFor(
+    pageA,
+    () => pageA.$eval('.peer-notice', (node) => node.textContent.trim()).catch(() => null),
+    8000,
+    'peer device add notice'
+  );
+  check('a peer device addition shows an informational notice', /added a device/i.test(peerNotice), peerNotice);
+  check('a peer device addition does not raise a key warning', !(await pageA.$('.key-warning')));
+  const afterPeerAdd = `after peer device ${suffix}`;
+  await typeSafely(pageA, 'textarea[name="message"]', afterPeerAdd);
+  await pageA.click('.send-btn');
+  await waitFor(
+    pageA,
+    () =>
+      pageA.evaluate(
+        (text) => [...document.querySelectorAll('.bubble-text')].some((node) => node.textContent.includes(text)),
+        afterPeerAdd
+      ),
+    10000,
+    'send after peer device add'
+  );
+  check('sending continues after the peer adds a device', !(await pageA.$('.composer-error')));
+
+  step = 'malicious identity downgrade is blocked';
+  const savedTrust = await peerTrustFields(seeded.verifiedPeerId);
+  check('the peer identity was available before the downgrade', Boolean(savedTrust.identity && savedTrust.deviceList));
+  await setPeerTrustFields(seeded.verifiedPeerId, { identity: null, deviceList: null });
+  await pageA.reload({ waitUntil: 'domcontentloaded' });
+  await waitFor(pageA, () => pageA.$('.sidebar .wordmark'), 20000, 'sidebar during downgrade');
+  await openConversation(pageA, seeded.verifiedName);
+  check(
+    'a server that drops the peer identity after it was seen raises a warning',
+    Boolean(await waitFor(pageA, () => pageA.$('.key-warning'), 8000, 'downgrade warning'))
+  );
+  const postsBeforeDowngrade = [];
+  const downgradeListener = (req) => {
+    if (req.method() === 'POST' && req.url().includes(`/api/messages/${seeded.verifiedPeerId}`)) {
+      postsBeforeDowngrade.push(req.url());
+    }
+  };
+  pageA.on('request', downgradeListener);
+  await typeSafely(pageA, 'textarea[name="message"]', `downgrade probe ${suffix}`);
+  await pageA.click('.send-btn');
+  const downgradeError = await waitFor(
+    pageA,
+    () => pageA.$eval('.composer-error', (node) => node.textContent.trim()).catch(() => null),
+    8000,
+    'downgrade send error'
+  );
+  pageA.off('request', downgradeListener);
+  check('the downgrade blocks sending', /identity is missing/i.test(downgradeError), downgradeError);
+  check('the downgrade never produces a legacy send', postsBeforeDowngrade.length === 0, JSON.stringify(postsBeforeDowngrade));
+  await setPeerTrustFields(seeded.verifiedPeerId, savedTrust);
+  await pageA.reload({ waitUntil: 'domcontentloaded' });
+  await waitFor(pageA, () => pageA.$('.sidebar .wordmark'), 20000, 'sidebar after downgrade restore');
+  await openConversation(pageA, seeded.verifiedName);
+  check('restoring the identity clears the downgrade warning', !(await pageA.$('.key-warning')));
+
+  step = 'revoke the other device';
+  await pageA.click('button[aria-label="Settings"]');
+  await waitFor(pageA, () => pageA.$('.devices-panel'), 5000, 'devices panel for revoke');
+  await pageA.evaluate(() => {
+    const other = [...document.querySelectorAll('.device-row')].find(
+      (node) => !node.classList.contains('is-current')
+    );
+    other?.querySelector('.device-revoke')?.click();
+  });
+  await waitFor(
+    pageA,
+    () =>
+      pageA.evaluate(() =>
+        [...document.querySelectorAll('.device-row')].some((node) =>
+          /revoked/i.test(node.innerText)
+        )
+      ),
+    15000,
+    'revoked device row'
+  );
+  check('revoking a device shows it as revoked', true);
+
+  step = 'a revoked device is shut out of the chat';
+  const removedText = await waitFor(
+    pageB,
+    async () => {
+      const text = await pageB.evaluate(
+        () => document.querySelector('.device-blocked')?.innerText || ''
+      );
+      return /this device was removed/i.test(text) ? text : null;
+    },
+    15000,
+    'revoked device screen'
+  );
+  check('a revoked device sees the removed message', Boolean(removedText));
+  check('a revoked device never sees the chat', !(await pageB.$('.sidebar .wordmark')));
+  check(
+    'the removed screen offers sign-in and reset',
+    /sign in again/i.test(removedText) && /reset identity/i.test(removedText)
+  );
+
+  step = 'revocation stops receipt of new messages';
+  await pageA.keyboard.press('Escape');
+  await waitFor(pageA, () => pageA.evaluate(() => !document.querySelector('[role="dialog"]')), 4000, 'settings closed after revoke');
+  await openConversation(pageA, seeded.verifiedName);
+  const afterRevoke = `after revoke ${suffix}`;
+  await typeSafely(pageA, 'textarea[name="message"]', afterRevoke);
+  await pageA.click('.send-btn');
+  await waitFor(
+    pageA,
+    () =>
+      pageA.evaluate(
+        (text) => [...document.querySelectorAll('.bubble-text')].some((node) => node.textContent.includes(text)),
+        afterRevoke
+      ),
+    10000,
+    'send after revoke'
+  );
+  const copyIds = await latestMessageKeys(me.user.id, seeded.verifiedPeerId);
+  check('new message copies include the sending device', copyIds.includes(ownDevice.deviceId), JSON.stringify(copyIds));
+  check('new message copies exclude the revoked device', !copyIds.includes(bDevice.deviceId), JSON.stringify(copyIds));
+  await pageB.reload({ waitUntil: 'domcontentloaded' });
+  await waitFor(
+    pageB,
+    () => pageB.evaluate(() => /this device was removed/i.test(document.querySelector('.device-blocked')?.innerText || '')),
+    15000,
+    'revoked gate after reload'
+  );
+  check('revocation survives a reload', true);
+
   step = 'identity reset applies the fresh device';
   await pageA.click('button[aria-label="Settings"]');
   await waitFor(pageA, () => pageA.$('.devices-panel'), 5000, 'devices panel for reset');
@@ -899,10 +1249,22 @@ async function run(browser) {
   );
 }
 
+async function resetDb() {
+  await mongoose.connect(DB_URL, { serverSelectionTimeoutMS: 4000 });
+  try {
+    await mongoose.connection.dropDatabase();
+  } finally {
+    await mongoose.disconnect();
+  }
+}
+
 async function main() {
+  // The suite owns 5002; the scan only skips it when an unrelated process got
+  // there first. The test database name is fixed so runs are deterministic.
   API_PORT = await pickPort();
   BASE = `http://localhost:${API_PORT}`;
-  DB_URL = `mongodb://127.0.0.1:27017/cipher_browser_multi_${suffix}`;
+  DB_URL = 'mongodb://127.0.0.1:27017/cipher_browser_multi';
+  await resetDb();
   const backend = spawn(process.execPath, ['server.js'], {
     cwd: root,
     env: {
@@ -936,6 +1298,7 @@ async function main() {
   } finally {
     await kill(backend);
     await browser.close();
+    await resetDb().catch(() => {});
     for (const c of checks) console.log(`${c.ok ? 'PASS' : 'FAIL'} ${c.name}`);
   }
 }

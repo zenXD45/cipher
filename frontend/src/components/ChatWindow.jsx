@@ -68,6 +68,12 @@ function MessageRow({ message, group, follows, index }) {
   const [body, setBody] = useState(null);
   const [revealed, setRevealed] = useState(false);
 
+  const v2 = message.payload?.v === 2;
+  const myKeyCopy = v2
+    ? message.payload?.keys?.find((key) => key.deviceId === deviceState?.deviceId)
+    : null;
+  const dossierKeyId = myKeyCopy?.keyId || message.keyId || '';
+
   useEffect(() => {
     let active = true;
     setBody(null);
@@ -184,7 +190,7 @@ function MessageRow({ message, group, follows, index }) {
             <dd className="min-w-0 text-right text-ink-muted">
               wrapped with RSA-OAEP ·{' '}
               <span className="font-mono text-[11.5px] tracking-[0.02em]">
-                key id {message.keyId ? `${message.keyId.slice(0, 12)}…` : 'none'}
+                key id {dossierKeyId ? `${dossierKeyId.slice(0, 12)}…` : 'none'}
               </span>
             </dd>
           </div>
@@ -198,8 +204,17 @@ function MessageRow({ message, group, follows, index }) {
           <div>
             <dt className="shrink-0 whitespace-nowrap font-semibold text-ink-faint">Storage</dt>
             <dd className="min-w-0 text-right text-ink-muted">
-              {message.payload?.forSender?.ct?.length} bytes for you ·{' '}
-              {message.payload?.forRecipient?.ct?.length} bytes for them
+              {v2 ? (
+                <>
+                  {message.payload?.keys?.length ?? 0} device copies ·{' '}
+                  {message.payload?.ct?.length} bytes
+                </>
+              ) : (
+                <>
+                  {message.payload?.forSender?.ct?.length} bytes for you ·{' '}
+                  {message.payload?.forRecipient?.ct?.length} bytes for them
+                </>
+              )}
             </dd>
           </div>
         </dl>
@@ -219,6 +234,7 @@ export default function ChatWindow() {
     sendError,
     loadError,
     keyWarning,
+    peerNotice,
     peerVerified,
     legacyVerified,
     closePeer,
@@ -438,6 +454,15 @@ export default function ChatWindow() {
           ))}
         </div>
       </div>
+
+      {peerNotice ? (
+        <p
+          className="peer-notice mx-3 mb-1 rounded-[9px] border border-line-soft bg-surface-raised px-3 py-2 text-[12.5px] leading-snug text-ink-muted"
+          role="status"
+        >
+          {peerNotice}
+        </p>
+      ) : null}
 
       {keyWarning ? (
         <div

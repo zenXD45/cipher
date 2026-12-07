@@ -110,3 +110,6 @@ jobs:
       - name: Browser suite
         run: npm run browser:test
         working-directory: backend
+      - name: Multi-device browser suite
+        run: node scripts/browser-multidevice.js
+        working-directory: backend

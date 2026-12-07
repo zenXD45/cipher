@@ -116,26 +116,6 @@ async function rowByName(page, name) {
   return null;
 }
 
-async function keywarnRotate() {
-  // pageB's token may already be stale (another context logged bob out), so mint a fresh one.
-  const login = await fetch(`${BASE}/api/auth/login`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ username: BOB, password: PASSWORD })
-  });
-  if (!login.ok) throw new Error(`key rotation login failed (${login.status})`);
-  const { token } = await login.json();
-  const bytes = crypto.getRandomValues(new Uint8Array(294));
-  const spki = Buffer.from(bytes).toString('base64');
-  const res = await fetch(`${BASE}/api/auth/keys`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-    body: JSON.stringify({ spki })
-  });
-  if (!res.ok) throw new Error(`key rotation failed (${res.status})`);
-  return res.json();
-}
-
 // Earlier security steps sign in as Bob in another context and then sign out,
 // which rotates his token and logs this page out. Restore the session before
 // checking block state from the blocked side.
@@ -150,10 +130,84 @@ async function blockEnsureBobLoggedIn(pageB) {
   await waitFor(pageB, () => pageB.$('.sidebar .wordmark'), 15000, 'bob sidebar after relogin');
 }
 
+// A real identity reset from the peer's own browser. Alice must see the MSK
+// change as a warning, re-verify the new safety number, and lose the old mark.
+async function resetBobIdentity(pageB) {
+  await pageB.click('button[aria-label="Settings"]');
+  await waitFor(pageB, () => pageB.$('.devices-panel'), 6000, 'bob devices panel');
+  await pageB.evaluate(() => {
+    [...document.querySelectorAll('.devices-panel button')]
+      .find((button) => button.textContent.trim() === 'Reset identity')
+      ?.click();
+  });
+  await waitFor(pageB, () => pageB.$('#reset-title'), 5000, 'bob reset dialog');
+  await typeSafely(pageB, 'input[name="resetPassword"]', PASSWORD);
+  await typeSafely(pageB, 'input[name="confirmUsername"]', BOB);
+  await pageB.click('.reset-confirm');
+  await waitFor(pageB, async () => !(await pageB.$('#reset-title')), 25000, 'bob reset complete');
+  await pageB.keyboard.press('Escape');
+  await waitFor(pageB, async () => !(await pageB.$('[role="dialog"]')), 5000, 'bob settings closed');
+}
+
+// Signs a thread read with the browser's own device key, so a pending or revoked
+// device gets the device-auth answer (403) rather than the unsigned 401.
+async function signedThreadStatus(page, peerId) {
+  return page.evaluate(async (targetPeerId) => {
+    const token = localStorage.getItem('cipher:token');
+    const me = await fetch('/api/auth/me', {
+      headers: { Authorization: `Bearer ${token}` }
+    }).then((res) => res.json());
+    const state = await new Promise((resolve, reject) => {
+      const open = indexedDB.open('cipher-keys', 2);
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const req = open.result
+          .transaction('keys', 'readonly')
+          .objectStore('keys')
+          .get(`device:${me.user.id}`);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      };
+    }).catch(() => null);
+    if (!state?.deviceId || !state?.signKeys?.privateKey) return null;
+
+    const enc = new TextEncoder();
+    const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode('')));
+    const bodyHash = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const ts = Math.floor(Date.now() / 1000);
+    const nonce = b64(crypto.getRandomValues(new Uint8Array(16)));
+    const path = `/api/messages/${targetPeerId}`;
+    const canon = (...fields) => fields.map((field) => `${enc.encode(field).length}:${field}`).join('');
+    const canonical = canon('cipher-req-v1', state.deviceId, 'GET', path, bodyHash, String(ts), nonce);
+    const key = await crypto.subtle.importKey(
+      'pkcs8',
+      bytes(state.signKeys.privateKey),
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['sign']
+    );
+    const signature = b64(
+      await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, enc.encode(canonical))
+    );
+    return fetch(path, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Cipher-Device': state.deviceId,
+        'X-Cipher-Timestamp': String(ts),
+        'X-Cipher-Nonce': nonce,
+        'X-Cipher-Signature': signature
+      }
+    }).then((res) => res.status);
+  }, peerId);
+}
+
 async function createInvite(page) {
-  await page.click('.invite-entry');
+  await page.evaluate(() => document.querySelector('.invite-entry')?.click());
   await waitFor(page, () => page.$('[role="dialog"]'), 5000, 'invite dialog');
-  await page.click('.invite-create');
+  // DOM click: the dialog is still animating in, so mouse coordinates can miss.
+  await page.evaluate(() => document.querySelector('.invite-create')?.click());
   const link = await waitFor(
     page,
     async () => {
@@ -167,7 +221,7 @@ async function createInvite(page) {
 }
 
 async function closeInviteDialog(page) {
-  await page.click('.invite-done');
+  await page.evaluate(() => document.querySelector('.invite-done')?.click());
   await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'invite dialog closed');
 }
 
@@ -568,7 +622,7 @@ step = "dossier"
   check('dossier names the sender copy', dossier.includes('forSender'));
   check('dossier names AES-GCM', dossier.includes('AES-GCM'));
   check('dossier shows a key id', /key id [0-9a-f]{12}…/.test(dossier));
-  check('dossier reports two copies', /bytes for you/.test(dossier) && /bytes for them/.test(dossier));
+  check('dossier reports a copy per device', /2 device copies/.test(dossier) && /bytes/.test(dossier), dossier);
 
 step = "typing"
   // ---- Typing indicator on the receiving side ----
@@ -834,7 +888,7 @@ step = 'alias: clear'
   page.off('request', aliasListener);
 
 step = "fresh device"
-  // ---- Different-device honesty: bob in fresh incognito (no IndexedDB) ----
+  // ---- Different-device honesty: a fresh incognito browser is a pending device ----
   const ctxC = await browser.createBrowserContext();
   const pageC = await ctxC.newPage();
   await pageC.setViewport({ width: 1280, height: 900 });
@@ -853,17 +907,30 @@ step = "fresh device"
   await typeSafely(pageC, 'input[name="username"]', BOB);
   await typeSafely(pageC, 'input[name="password"]', PASSWORD);
   await pageC.click('button[type="submit"]');
-  await waitFor(pageC, () => pageC.$('.sidebar .wordmark'), 15000, 'bob fresh device logged in');
-  const rowC = await waitFor(pageC, () => rowByName(pageC, ALICE), 10000, 'alice row');
-  check('fresh device lists the accepted conversation', Boolean(rowC));
-  await rowC.click();
-  const locked = await waitFor(pageC, () => pageC.$('.message-bubble .bubble-text') || pageC.$('.thread-empty'), 10000, 'thread or empty');
-  if (locked) {
-    const texts = await pageC.$$eval('.message-bubble .bubble-text', (els) => els.map((e) => e.textContent));
-    check('fresh device shows locked messages', texts.every((t) => t.includes('encrypted for a different device')));
-  } else {
-    check('fresh device shows locked messages', false, 'no bubbles rendered');
-  }
+  await waitFor(pageC, () => pageC.$('.device-gate'), 15000, 'bob fresh device gate');
+  check(
+    'fresh device shows the pending gate',
+    (await pageC.$eval('#device-gate-title', (e) => e.textContent)).includes('This device needs approval')
+  );
+  check('fresh device cannot use the chat', !(await pageC.$('.sidebar .wordmark')), 'chat rendered for a pending device');
+  const pending = await pageC.evaluate(async () => {
+    const token = localStorage.getItem('cipher:token');
+    const auth = { Authorization: `Bearer ${token}` };
+    const devices = await fetch('/api/devices', { headers: auth }).then((res) => res.json());
+    const conversations = await fetch('/api/conversations', { headers: auth }).then((res) => res.json());
+    return {
+      statuses: (devices.devices || []).map((device) => device.status),
+      peerId: conversations.conversations?.[0]?.peerId ?? null
+    };
+  });
+  const pendingThread = pending.peerId ? await signedThreadStatus(pageC, pending.peerId) : null;
+  check('the fresh browser is registered as pending', pending.statuses.includes('pending'), JSON.stringify(pending));
+  check(
+    'a pending device cannot download the thread ciphertext',
+    pendingThread === 403,
+    `status=${pendingThread}`
+  );
+  check('fresh device renders no old messages', !(await pageC.$('.message-bubble')));
 
 step = 'security: directory'
   const directoryStatus = await pageB.evaluate(async () => {
@@ -886,7 +953,64 @@ step = 'security: directory'
   check('connected peer can fetch alice profile', friendStatus === 200, `status=${friendStatus}`);
 
 step = 'security: invite reuse'
-  // Fresh browser, logged out, XSS sentinel armed before any app script runs.
+  // A signed-in, certified browser can reach the invite screen; a consumed
+  // invite must still report the generic invalid state and never auto-connect.
+  await pageB.evaluateOnNewDocument(() => {
+    window.__xss = 0;
+    const trip = () => {
+      window.__xss = 1;
+    };
+    window.alert = trip;
+    window.confirm = trip;
+    window.prompt = trip;
+  });
+  await pageB.goto(`${BASE}/invite/${inviteToken}`, { waitUntil: 'domcontentloaded' });
+  await settle(pageB);
+  check(
+    'consumed invite url strips the token too',
+    await waitFor(pageB, () => !pageB.url().includes(inviteToken), 8000, 'reused url cleanup')
+  );
+  const reusedHeading = await waitFor(
+    pageB,
+    async () => {
+      const el = await pageB.$('#invite-heading');
+      return el ? (await el.evaluate((e) => e.textContent)).trim() : null;
+    },
+    20000,
+    'reused invite state'
+  );
+  check('consumed invite shows the generic invalid state', /no longer valid/i.test(reusedHeading), reusedHeading);
+  check('consumed invite is not auto-accepted', !(await pageB.$('.chat-window')));
+  check('consumed invite executes no xss', (await pageB.evaluate(() => window.__xss)) === 0);
+
+step = 'security: hostile token'
+  const hostileToken = '<img src=x onerror=window.__xss=1>';
+  await pageB.goto(`${BASE}/invite/${encodeURIComponent(hostileToken)}`, { waitUntil: 'domcontentloaded' });
+  await settle(pageB);
+  const hostileHeading = await waitFor(
+    pageB,
+    async () => {
+      const el = await pageB.$('#invite-heading');
+      return el ? (await el.evaluate((e) => e.textContent)).trim() : null;
+    },
+    15000,
+    'hostile token state'
+  );
+  check('hostile token reaches the invalid state', /no longer valid/i.test(hostileHeading), hostileHeading);
+  const hostileDom = await pageB.evaluate(() => ({
+    injectedImages: document.querySelectorAll('img[src="x"]').length,
+    injectedScripts: [...document.scripts].filter((s) => (s.textContent || '').includes('__xss')).length,
+    xss: window.__xss
+  }));
+  check('hostile token injects no img/script', hostileDom.injectedImages === 0 && hostileDom.injectedScripts === 0, JSON.stringify(hostileDom));
+  check('hostile token executes no xss', hostileDom.xss === 0);
+  await pageB.evaluate(() => sessionStorage.removeItem('cipher:invite'));
+  await pageB.goto(BASE, { waitUntil: 'domcontentloaded' });
+  await settle(pageB);
+  await waitFor(pageB, () => pageB.$('.sidebar .wordmark'), 15000, 'bob chat after invite probes');
+
+step = 'security: avatar xss'
+  // A fresh signed-out browser for Dave; the XSS sentinel runs before app scripts.
   const ctxE = await browser.createBrowserContext();
   const pageE = await ctxE.newPage();
   await pageE.setViewport({ width: 1280, height: 900 });
@@ -913,52 +1037,6 @@ step = 'security: invite reuse'
     window.prompt = trip;
   });
 
-  await pageE.goto(`${BASE}/invite/${inviteToken}`, { waitUntil: 'domcontentloaded' });
-  await settle(pageE);
-  check(
-    'consumed invite url strips the token too',
-    await waitFor(pageE, () => !pageE.url().includes(inviteToken), 8000, 'reused url cleanup')
-  );
-  check('consumed invite shows the auth banner', Boolean(await pageE.$('.invite-banner')));
-  await typeSafely(pageE, 'input[name="username"]', BOB);
-  await typeSafely(pageE, 'input[name="password"]', PASSWORD);
-  await pageE.click('button[type="submit"]');
-  const reusedHeading = await waitFor(
-    pageE,
-    async () => {
-      const el = await pageE.$('#invite-heading');
-      return el ? (await el.evaluate((e) => e.textContent)).trim() : null;
-    },
-    20000,
-    'reused invite state'
-  );
-  check('consumed invite shows the generic invalid state', /no longer valid/i.test(reusedHeading), reusedHeading);
-  check('consumed invite is not auto-accepted', !(await pageE.$('.chat-window')));
-  check('consumed invite executes no xss', (await pageE.evaluate(() => window.__xss)) === 0);
-
-step = 'security: hostile token'
-  const hostileToken = '<img src=x onerror=window.__xss=1>';
-  await pageE.goto(`${BASE}/invite/${encodeURIComponent(hostileToken)}`, { waitUntil: 'domcontentloaded' });
-  await settle(pageE);
-  const hostileHeading = await waitFor(
-    pageE,
-    async () => {
-      const el = await pageE.$('#invite-heading');
-      return el ? (await el.evaluate((e) => e.textContent)).trim() : null;
-    },
-    15000,
-    'hostile token state'
-  );
-  check('hostile token reaches the invalid state', /no longer valid/i.test(hostileHeading), hostileHeading);
-  const hostileDom = await pageE.evaluate(() => ({
-    injectedImages: document.querySelectorAll('img[src="x"]').length,
-    injectedScripts: [...document.scripts].filter((s) => (s.textContent || '').includes('__xss')).length,
-    xss: window.__xss
-  }));
-  check('hostile token injects no img/script', hostileDom.injectedImages === 0 && hostileDom.injectedScripts === 0, JSON.stringify(hostileDom));
-  check('hostile token executes no xss', hostileDom.xss === 0);
-
-step = 'security: avatar xss'
   const hostileAvatar = 'https://example.org/a.png" onerror="window.__xss=1';
   const avatarPatch = await page.evaluate(async (avatar) => {
     const token = localStorage.getItem('cipher:token');
@@ -975,9 +1053,6 @@ step = 'security: avatar xss'
   const avatarToken = avatarInviteUrl.split('/invite/')[1] || '';
   await closeInviteDialog(page);
 
-  // Log dave out of the hostile-token screen, then sign him up via a fresh invite.
-  await pageE.click('.invite-account button');
-  await waitFor(pageE, () => pageE.$('#auth-title'), 8000, 'signed out');
   await pageE.goto(`${BASE}/invite/${avatarToken}`, { waitUntil: 'domcontentloaded' });
   await settle(pageE);
   check('avatar invite strips the token at boot', await waitFor(pageE, () => !pageE.url().includes(avatarToken), 8000, 'avatar url cleanup'));
@@ -1197,23 +1272,31 @@ step = 'audit: semantics'
   await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'no-preference' }]);
   await page.setViewport({ width: 1280, height: 900 });
 
-step = 'key warning'
-  // An earlier fresh-device login may already have rotated bob's key. Settle that
-  // baseline through the UI so the rotation below is the one under test.
-  if (await page.$('.key-warning')) {
-    await page.click('.key-warning-verify');
-    await waitFor(page, () => page.$('.safety-verify'), 5000, 'baseline verify button');
-    await page.click('.safety-verify');
-    await waitFor(page, async () => !(await page.$('.key-warning')), 5000, 'baseline warning cleared');
-    await page.click('.safety-dialog button[aria-label="Close"]');
-    await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'baseline dialog closed');
-  }
-  check('no key warning before rotation', !(await page.$('.key-warning')));
+step = 'identity reset warning'
+  // The old "rotate key" flow is gone. A contact identity reset is the real
+  // key-change event now: the old verification must not carry over, the safety
+  // number must change, and sending is blocked until the new key is verified.
+  check('no identity warning before the reset', !(await page.$('.key-warning')));
+  await page.click('.chat-verify');
+  await waitFor(
+    page,
+    () => page.$eval('.safety-number', (e) => /^(\d{5} ){11}\d{5}$/.test(e.textContent.trim())),
+    8000,
+    'pre-reset safety number'
+  );
+  const safetyNumberBefore = await page.$eval('.safety-number', (e) => e.textContent.trim());
+  await page.click('.safety-dialog button[aria-label="Close"]');
+  await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'pre-reset safety dialog closed');
 
-  await keywarnRotate();
+  await resetBobIdentity(pageB);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await settle(page);
+  await waitFor(page, () => page.$('.sidebar .wordmark'), 12000, 'reset warning reload shell');
+  const resetWarnRow = await waitFor(page, () => rowByName(page, BOB), 8000, 'bob row after reset');
+  await resetWarnRow.click();
   check(
-    'key rotation shows a warning before sending',
-    Boolean(await waitFor(page, () => page.$('.key-warning'), 8000, 'key change warning'))
+    'an identity reset shows a warning before sending',
+    Boolean(await waitFor(page, () => page.$('.key-warning'), 10000, 'identity change warning'))
   );
   check(
     'warning sits before the composer',
@@ -1231,20 +1314,30 @@ step = 'key warning'
     'warning explains the key changed',
     (await page.$eval('.key-warning', (e) => e.textContent)).includes('security key changed')
   );
+  check('warning offers a local accept', Boolean(await page.$('.key-warning-accept')));
+  check(
+    'the previous verification is invalidated',
+    (await page.$eval('.chat-verify', (e) => e.textContent.trim())) === 'Verify'
+  );
 
   await page.click('.key-warning-verify');
-  await waitFor(page, () => page.$('.safety-dialog .safety-number'), 5000, 'safety number dialog');
+  await waitFor(
+    page,
+    () => page.$eval('.safety-number', (e) => /^(\d{5} ){11}\d{5}$/.test(e.textContent.trim())),
+    8000,
+    'post-reset safety number'
+  );
   const safetyNumberText = await page.$eval('.safety-number', (e) => e.textContent.trim());
   check(
-    'safety number is 12 groups of 5 digits',
-    /^(\d{5} ){11}\d{5}$/.test(safetyNumberText),
-    safetyNumberText
+    'the reset changes the safety number',
+    safetyNumberText !== safetyNumberBefore,
+    `${safetyNumberBefore} -> ${safetyNumberText}`
   );
   const safetyFingerprints = await page.$$eval('.safety-fingerprint', (els) =>
     els.map((e) => e.textContent.trim())
   );
   check(
-    'safety dialog shows both fingerprints',
+    'safety dialog shows both account fingerprints',
     safetyFingerprints.length === 2 &&
       safetyFingerprints.every((f) => /^([0-9a-f]{8} ){7}[0-9a-f]{8}$/.test(f)),
     JSON.stringify(safetyFingerprints)
@@ -1257,7 +1350,7 @@ step = 'key warning'
   await page.reload({ waitUntil: 'domcontentloaded' });
   await settle(page);
   await waitFor(page, () => page.$('.sidebar .wordmark'), 12000, 'key warning reload shell');
-  const keywarnRow = await waitFor(page, () => rowByName(page, BOB), 8000, 'bob row after rotation');
+  const keywarnRow = await waitFor(page, () => rowByName(page, BOB), 8000, 'bob row after reset');
   await keywarnRow.click();
   check(
     'warning survives close/reopen until verified',
@@ -1282,13 +1375,18 @@ step = 'key warning'
   await page.click('.safety-dialog button[aria-label="Close"]');
   await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'verified dialog closed');
 
-  await keywarnRotate();
+  await resetBobIdentity(pageB);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await settle(page);
+  await waitFor(page, () => page.$('.sidebar .wordmark'), 12000, 'second reset reload shell');
+  const secondResetRow = await waitFor(page, () => rowByName(page, BOB), 8000, 'bob row after second reset');
+  await secondResetRow.click();
   check(
-    'a further rotation brings the warning back',
-    Boolean(await waitFor(page, () => page.$('.key-warning'), 8000, 'second warning'))
+    'a further reset brings the warning back',
+    Boolean(await waitFor(page, () => page.$('.key-warning'), 10000, 'second warning'))
   );
   check(
-    'prior verification is invalidated',
+    'prior verification is invalidated by the further reset',
     (await page.$eval('.chat-verify', (e) => e.textContent.trim())) === 'Verify'
   );
 
@@ -1315,11 +1413,7 @@ step = 'key warning'
     'block removes the conversation from the blocked list',
     await waitFor(pageB, async () => !(await rowByName(pageB, ALICE)), 8000, 'bob blocked row gone')
   );
-  const blockedThreadStatus = await pageB.evaluate(async (peerId) => {
-    const token = localStorage.getItem('cipher:token');
-    const res = await fetch(`/api/messages/${peerId}`, { headers: { Authorization: `Bearer ${token}` } });
-    return res.status;
-  }, aliceId);
+  const blockedThreadStatus = await signedThreadStatus(pageB, aliceId);
   check('blocked peer cannot open the thread', blockedThreadStatus === 403, `status=${blockedThreadStatus}`);
 
   step = 'block: unblock';
@@ -1467,8 +1561,20 @@ step = 'push: notifications control'
   check('pushnote account created', pushnoteSignup.status === 201, `status=${pushnoteSignup.status}`);
   const pushnoteAccount = await pushnoteSignup.json();
   await pushnotePage.evaluateOnNewDocument(
-    (token) => localStorage.setItem('cipher:token', token),
-    pushnoteAccount.token
+    ({ token, bootstrapToken, userId }) => {
+      localStorage.setItem('cipher:token', token);
+      if (bootstrapToken) {
+        sessionStorage.setItem(
+          `cipher:bootstrapToken:${userId}`,
+          JSON.stringify({ token: bootstrapToken, expiresAt: Date.now() + 10 * 60 * 1000 })
+        );
+      }
+    },
+    {
+      token: pushnoteAccount.token,
+      bootstrapToken: pushnoteAccount.bootstrapToken,
+      userId: pushnoteAccount.user.id
+    }
   );
   await pushnotePage.goto(BASE, { waitUntil: 'domcontentloaded' });
   await settle(pushnotePage);

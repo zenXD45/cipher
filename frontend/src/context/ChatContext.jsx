@@ -650,6 +650,11 @@ export function ChatProvider({ children }) {
   }, []);
 
   const markVerified = useCallback(async () => {
+    // Verifying a contact who reset their identity must pin the new MSK first;
+    // the old pin no longer matches what the dialog showed.
+    if (keyWarning?.reason === 'identity-changed' && peer?.id) {
+      if (!(await acceptPeerIdentity(peer.id))) return;
+    }
     const pin = peerPinRef.current;
     if (user && peer && pin?.masterFingerprint) {
       try {
@@ -707,7 +712,7 @@ export function ChatProvider({ children }) {
     setPeerVerified(true);
     setKeyWarning(null);
     setLegacyVerified(false);
-  }, [user, peer]);
+  }, [user, peer, keyWarning, acceptPeerIdentity]);
 
   const loadOlder = useCallback(async () => {
     if (!peer || messages.length === 0) return;
@@ -961,7 +966,7 @@ export function ChatProvider({ children }) {
           const omitted =
             Number.isInteger(certifiedEpoch) &&
             recipientEpoch !== null &&
-            recipientEpoch <= certifiedEpoch;
+            certifiedEpoch <= recipientEpoch;
           return {
             locked: omitted ? 'omitted-device' : opened.locked,
             recipientEpoch,
