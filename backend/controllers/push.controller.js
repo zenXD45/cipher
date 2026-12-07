@@ -42,17 +42,23 @@ export async function subscribe(req, res) {
   }
 
   const owner = { userId: req.userId, endpoint };
+  // Identity accounts subscribe through a certified-device-signed request, so
+  // the row is scoped to that device and revocation can delete it. Legacy
+  // pre-identity rows keep no deviceId.
+  const update = { keys: { p256dh, auth } };
+  if (req.device?.deviceId) update.deviceId = req.device.deviceId;
+
   try {
     await PushSubscription.findOneAndUpdate(
       owner,
-      { $set: { keys: { p256dh, auth } } },
+      { $set: update },
       { upsert: true, setDefaultsOnInsert: true }
     );
   } catch (err) {
     // A concurrent upsert can win the compound index first; retry without
     // upsert so this user's endpoint row still gets the latest keys.
     if (err?.code !== 11000) throw err;
-    await PushSubscription.updateOne(owner, { $set: { keys: { p256dh, auth } } });
+    await PushSubscription.updateOne(owner, { $set: update });
   }
 
   res.status(201).json({ ok: true });

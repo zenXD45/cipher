@@ -356,7 +356,13 @@ export function createApp(overrides = {}) {
   api.post('/messages/:id/read', requireAuth, messages.markRead);
 
   api.get('/push/public-key', requireAuth, push.getPublicKey);
-  api.post('/push/subscribe', requireAuth, pushLimiter, push.subscribe);
+  api.post(
+    '/push/subscribe',
+    requireAuth,
+    pushLimiter,
+    requireDeviceSignatureIfIdentity(),
+    push.subscribe
+  );
   api.delete('/push/subscribe', requireAuth, pushLimiter, push.unsubscribe);
 
   api.post('/devices', requireAuth, deviceRegisterLimiter, devices.registerDevice);

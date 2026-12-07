@@ -1,5 +1,6 @@
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import request from 'supertest';
 import config from '../config/index.js';
 import {
@@ -14,14 +15,59 @@ import {
   connectPair
 } from './helpers.js';
 import { PushSubscription } from '../models/PushSubscription.js';
+import { Device } from '../models/Device.js';
+import { makeIdentity, makeDevice, makeDeviceList, signRequest } from './deviceFixtures.js';
+import { storeStatement } from '../utils/deviceLists.js';
 import { setPushSender, resetPushSender } from '../utils/push.js';
 
 let app;
 
 const PASSWORD = 'Password-1234';
+const uniq = () => crypto.randomBytes(6).toString('hex');
 const auth = (user) => ({ Authorization: `Bearer ${user.token}` });
 const endpointFor = (name) => `https://push.example.test/send/${name}`;
 const validKeys = () => ({ p256dh: 'BOr8_test_p256dh_key', auth: 'test_auth_key' });
+
+function publicIdentityPayload(identity) {
+  const { userId, ...rest } = identity;
+  return rest;
+}
+
+async function bootstrapUser(username) {
+  const reg = await signup(app, username);
+  const userId = reg.user.id;
+  const identityResult = makeIdentity(userId);
+  const approver = makeDevice(userId, identityResult, 'Primary');
+  const { statement, signature } = makeDeviceList(userId, identityResult, [approver], 1);
+  const res = await request(app)
+    .post('/api/identity/bootstrap')
+    .set(auth(reg))
+    .send({
+      bootstrapToken: reg.bootstrapToken,
+      identity: publicIdentityPayload(identityResult.identity),
+      device: {
+        deviceId: approver.device.deviceId,
+        name: 'Primary',
+        messageSpki: approver.device.messageSpki,
+        signSpki: approver.device.signSpki,
+        certificate: approver.device.certificate
+      },
+      deviceList: statement,
+      statementSignature: signature
+    });
+  assert.equal(res.status, 201);
+  return { reg, userId, identityResult, approver };
+}
+
+function signedSubscribe(user, device, body, path = '/api/push/subscribe') {
+  const raw = JSON.stringify(body);
+  return request(app)
+    .post(path)
+    .set(auth(user))
+    .set(signRequest(device, 'POST', path, raw))
+    .set('content-type', 'application/json')
+    .send(raw);
+}
 
 function subscribe(user, body) {
   return request(app).post('/api/push/subscribe').set(auth(user)).send(body);
@@ -325,5 +371,77 @@ describe('push notifications', () => {
       .send({ password: PASSWORD });
     assert.equal(deleted.status, 200);
     assert.equal(await PushSubscription.countDocuments({ userId: user.user.id }), 0);
+  });
+
+  test('push subscribe requires the certified device, records it, and revocation deletes its rows', async () => {
+    const { reg, userId, identityResult, approver } = await bootstrapUser(`pushdev${uniq()}`);
+    const endpoint = endpointFor('device-scope');
+
+    // An identity account cannot subscribe with a bare JWT.
+    const unsigned = await subscribe(reg, { endpoint, keys: validKeys() });
+    assert.equal(unsigned.status, 401);
+    assert.equal(await PushSubscription.countDocuments({ endpoint }), 0);
+
+    // A pending device cannot subscribe either.
+    const pending = makeDevice(userId, identityResult, 'Pending phone');
+    pending.device.status = 'pending';
+    pending.device.expiresAt = new Date(Date.now() + 60_000);
+    await Device.create(pending.device);
+    const pendingRes = await signedSubscribe(reg, pending, { endpoint, keys: validKeys() });
+    assert.equal(pendingRes.status, 403);
+    assert.equal(await PushSubscription.countDocuments({ endpoint }), 0);
+
+    // The certified device's signed subscription is recorded against it.
+    const primary = await signedSubscribe(reg, approver, { endpoint, keys: validKeys() });
+    assert.equal(primary.status, 201);
+    let row = await PushSubscription.findOne({ endpoint }).lean();
+    assert.equal(row.deviceId, approver.device.deviceId);
+    assert.equal(await PushSubscription.countDocuments({ endpoint }), 1);
+
+    // A second certified device gets its own scoped row.
+    const second = makeDevice(userId, identityResult, 'Phone');
+    second.device.certifiedEpoch = 2;
+    await Device.create(second.device);
+    const list2 = makeDeviceList(userId, identityResult, [approver, second], 2);
+    await storeStatement(userId, list2.statement, list2.signature);
+
+    const secondEndpoint = endpointFor('device-scope-2');
+    const secondRes = await signedSubscribe(reg, second, {
+      endpoint: secondEndpoint,
+      keys: validKeys()
+    });
+    assert.equal(secondRes.status, 201);
+    row = await PushSubscription.findOne({ endpoint: secondEndpoint }).lean();
+    assert.equal(row.deviceId, second.device.deviceId);
+
+    // Revoking the second device removes only its rows; the primary survives.
+    const revokedSecond = {
+      device: { ...second.device, status: 'revoked' }
+    };
+    const list3 = makeDeviceList(userId, identityResult, [approver, revokedSecond], 3);
+    const body = {
+      deviceList: list3.statement,
+      statementSignature: list3.signature
+    };
+    const raw = JSON.stringify(body);
+    const path = `/api/devices/${second.device.deviceId}`;
+    const revoked = await request(app)
+      .delete(path)
+      .set(auth(reg))
+      .set(signRequest(approver, 'DELETE', path, raw))
+      .set('content-type', 'application/json')
+      .send(raw);
+    assert.equal(revoked.status, 200);
+
+    assert.equal(
+      await PushSubscription.countDocuments({ deviceId: second.device.deviceId }),
+      0
+    );
+    assert.ok(
+      await PushSubscription.exists({
+        endpoint,
+        deviceId: approver.device.deviceId
+      })
+    );
   });
 });

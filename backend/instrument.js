@@ -3,8 +3,37 @@ import * as Sentry from '@sentry/node';
 const dsn = process.env.SENTRY_DSN?.trim();
 const enabled = Boolean(dsn) && process.env.NODE_ENV !== 'test';
 
-// Never send request bodies, headers, cookies, query strings, user data, or
-// stack-frame locals: they can contain ciphertext metadata, tokens, or keys.
+const REDACTED = '[redacted]';
+const GENERIC_CRYPTO_ERROR = 'Cryptographic operation failed';
+// Keys whose values are key material, proofs, or single-use secrets.
+const SENSITIVE_KEY = /(cert|signature|bundle|challenge|spki|secret|password|token|nonce|private)/i;
+// A long base64/base64url run is certificate, signature, key, or ciphertext.
+const BASE64_RUN = /[A-Za-z0-9+/_-]{64,}={0,2}/g;
+// Free text such as "signature: <base64>" in an error message.
+const LABELLED_SECRET =
+  /((?:certificate|signature|bundle|challenge|spki|secret|token|nonce|private)[a-z]*\s*[:=]\s*)\S+/gi;
+
+function redactText(value) {
+  return value.replace(BASE64_RUN, REDACTED).replace(LABELLED_SECRET, `$1${REDACTED}`);
+}
+
+// Redact by key name and by content at every level of a Sentry payload branch.
+function scrubValue(value, depth = 0) {
+  if (typeof value === 'string') return redactText(value);
+  if (Array.isArray(value)) return value.map((item) => scrubValue(item, depth + 1));
+  if (value && typeof value === 'object' && depth < 12) {
+    for (const key of Object.keys(value)) {
+      value[key] = SENSITIVE_KEY.test(key) ? REDACTED : scrubValue(value[key], depth + 1);
+    }
+    return value;
+  }
+  return depth >= 12 ? REDACTED : value;
+}
+
+// Never send request bodies, headers, cookies, query strings, user data,
+// certificates/signatures/bundles/challenges, or stack-frame locals: they can
+// contain ciphertext metadata, tokens, or keys. A crypto failure's text is
+// replaced wholesale, so no key material or signature survives in it.
 export function scrubSentryEvent(event) {
   delete event.user;
   if (event.request) {
@@ -18,6 +47,14 @@ export function scrubSentryEvent(event) {
   }
   for (const exception of event.exception?.values ?? []) {
     for (const frame of exception.stacktrace?.frames ?? []) delete frame.vars;
+    if (typeof exception.value === 'string') {
+      const redacted = redactText(exception.value);
+      if (redacted !== exception.value) exception.value = GENERIC_CRYPTO_ERROR;
+    }
+  }
+  if (typeof event.message === 'string') event.message = redactText(event.message);
+  for (const field of ['extra', 'contexts', 'tags', 'breadcrumbs', 'modules']) {
+    if (event[field] !== undefined) event[field] = scrubValue(event[field]);
   }
   return event;
 }

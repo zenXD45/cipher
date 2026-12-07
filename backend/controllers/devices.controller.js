@@ -457,6 +457,8 @@ export async function resetIdentity(req, res) {
   );
   await Pairing.deleteMany({ userId: req.userId });
   await Verification.deleteMany({ $or: [{ userId: req.userId }, { peerId: req.userId }] });
+  // Every device is revoked below, so no old subscription may survive the reset.
+  await PushSubscription.deleteMany({ userId: req.userId });
 
   const deviceDoc = await Device.findOneAndUpdate(
     { userId: req.userId, deviceId: body.device.deviceId },

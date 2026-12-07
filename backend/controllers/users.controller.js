@@ -5,11 +5,22 @@ import { Message } from '../models/Message.js';
 import { Invite } from '../models/Invite.js';
 import { Connection } from '../models/Connection.js';
 import { Block } from '../models/Block.js';
+import { Challenge } from '../models/Challenge.js';
+import { Device } from '../models/Device.js';
+import { Pairing } from '../models/Pairing.js';
 import { PushSubscription } from '../models/PushSubscription.js';
+import { Verification } from '../models/Verification.js';
 import { canAccessPeer, connectionPair, hiddenPeerIds } from '../utils/access.js';
 import { consumeReauthNonce } from '../utils/bootstrap.js';
 import { verifyGoogleCredential, GoogleAuthError } from '../utils/google.js';
+import { publicIdentity } from '../utils/identity.js';
 import { sanitizeAvatar, validateUsername } from './auth.controller.js';
+
+function signedDeviceList(user) {
+  if (!user.deviceList) return null;
+  const { statement, signature, epoch } = user.deviceList;
+  return { statement, signature, epoch };
+}
 
 function profileFor(user) {
   return {
@@ -20,6 +31,10 @@ function profileFor(user) {
     publicKey: user.activeKey
       ? { spki: user.activeKey.spki, fingerprint: user.activeKey.fingerprint }
       : null,
+    identity: publicIdentity(user),
+    // The signed list only ever lists certified and revoked devices; pending
+    // devices are deliberately not part of the public profile.
+    deviceList: signedDeviceList(user),
     createdAt: user.createdAt
   };
 }
@@ -57,7 +72,9 @@ async function hasRelationship(me, peerId) {
 
 export async function getUser(req, res) {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'No such user' });
-  const user = await User.findById(req.params.id).select('username avatar activeKey identity createdAt').lean();
+  const user = await User.findById(req.params.id)
+    .select('username avatar activeKey identity deviceList createdAt')
+    .lean();
   if (!user) return res.status(404).json({ error: 'No such user' });
 
   if (String(user._id) !== req.userId) {
@@ -168,7 +185,9 @@ export async function updateAccount(req, res) {
       avatar: user.avatar || '',
       publicKey: user.activeKey
         ? { spki: user.activeKey.spki, fingerprint: user.activeKey.fingerprint }
-        : null
+        : null,
+      identity: publicIdentity(user),
+      deviceList: signedDeviceList(user)
     };
     for (const peerId of peers) io.to(`user:${peerId}`).emit('profile:update', payload);
   }
@@ -211,6 +230,10 @@ export async function deleteAccount(req, res) {
   await Connection.deleteMany({ $or: [{ a: req.userId }, { b: req.userId }] });
   await Block.deleteMany({ $or: [{ blockerId: req.userId }, { blockedId: req.userId }] });
   await Message.deleteMany({ $or: [{ senderId: req.userId }, { recipientId: req.userId }] });
+  await Device.deleteMany({ userId: req.userId });
+  await Pairing.deleteMany({ userId: req.userId });
+  await Challenge.deleteMany({ userId: req.userId });
+  await Verification.deleteMany({ $or: [{ userId: req.userId }, { peerId: req.userId }] });
   await PushSubscription.deleteMany({ userId: req.userId });
   await User.deleteOne({ _id: req.userId });
   res.json({ ok: true });
