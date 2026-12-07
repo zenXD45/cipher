@@ -66,7 +66,8 @@ export function migrateLegacyKeys(old) {
     signKeys: null,
     identityKeys: null,
     deviceList: null,
-    certifiedEpoch: null
+    certifiedEpoch: null,
+    deviceCertificate: null
   };
 }
 

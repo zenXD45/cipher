@@ -81,7 +81,7 @@ export function buildDeviceCert({ userId, deviceId, messageSpki, signSpki }, sel
   return signCanonical(selfSigningPrivateKey, canon('cipher-device-v1', userId, deviceId, messageSpki, signSpki));
 }
 
-function deviceListCanonical(statement) {
+export function deviceListCanonical(statement) {
   const devices = [...statement.devices].sort((a, b) => (a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0));
   const fields = ['cipher-devicelist-v1', statement.userId, String(statement.epoch), statement.masterFingerprint];
   for (const d of devices) {

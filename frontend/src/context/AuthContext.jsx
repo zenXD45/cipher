@@ -26,7 +26,8 @@ function blankState() {
     signKeys: null,
     identityKeys: null,
     deviceList: null,
-    certifiedEpoch: null
+    certifiedEpoch: null,
+    deviceCertificate: null
   };
 }
 
@@ -198,7 +199,12 @@ export function AuthProvider({ children }) {
       throw err;
     }
 
-    state = { ...state, deviceId: device.deviceId, status: device.status };
+    state = {
+      ...state,
+      deviceId: device.deviceId,
+      status: device.status,
+      deviceCertificate: device.certificate ?? state.deviceCertificate ?? null
+    };
     await keyStore.setDeviceState(userId, state);
     setDeviceStateValue(state);
 
@@ -207,11 +213,18 @@ export function AuthProvider({ children }) {
     // An already-certified browser must still hold the identity root it claims.
     if (device.status === 'certified') {
       await assertStoredIdentity(userId, state.identityKeys, profile.identity);
+      const storedList = profile.deviceList ?? state.deviceList;
+      if (
+        storedList &&
+        !(await verifyDeviceList(storedList.statement, storedList.signature, state.identityKeys.master.publicKey))
+      ) {
+        throw new Error('The server device list does not verify');
+      }
       forgetBootstrapToken(userId);
       state = {
         ...state,
-        deviceList: profile.deviceList ?? state.deviceList,
-        certifiedEpoch: profile.deviceList?.epoch ?? state.certifiedEpoch
+        deviceList: storedList ?? null,
+        certifiedEpoch: storedList?.epoch ?? state.certifiedEpoch
       };
       await keyStore.setDeviceState(userId, state);
       setDeviceStateValue(state);
@@ -393,11 +406,22 @@ export function AuthProvider({ children }) {
     if (!user?.id || !deviceState?.deviceId) return deviceState;
     const data = await api.devices();
     const mine = data.devices.find((d) => d.deviceId === deviceState.deviceId);
+    const list = data.deviceList ?? deviceState.deviceList;
+    // A certified reload must verify the MSK-signed list before it can replace
+    // the trusted slot; an unverified list is refused, never persisted.
+    if (
+      list &&
+      deviceState.identityKeys?.master?.publicKey &&
+      !(await verifyDeviceList(list.statement, list.signature, deviceState.identityKeys.master.publicKey))
+    ) {
+      throw new Error('The server device list does not verify');
+    }
     const next = {
       ...deviceState,
       status: mine?.status ?? deviceState.status,
-      deviceList: data.deviceList ?? deviceState.deviceList,
-      certifiedEpoch: data.deviceList?.epoch ?? deviceState.certifiedEpoch
+      deviceList: list ?? null,
+      certifiedEpoch: list?.epoch ?? deviceState.certifiedEpoch,
+      deviceCertificate: mine?.certificate ?? deviceState.deviceCertificate ?? null
     };
     await keyStore.setDeviceState(user.id, next);
     setDeviceStateValue(next);
