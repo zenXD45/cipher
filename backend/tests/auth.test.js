@@ -6,9 +6,7 @@ import {
   closeTestDb,
   makeApp,
   signup,
-  attachKey,
-  fakeSpki,
-  spkiFingerprint
+  fakeSpki
 } from './helpers.js';
 import { User } from '../models/User.js';
 
@@ -129,26 +127,26 @@ describe('auth', () => {
     assert.equal(res.status, 401);
   });
 
-  test('PUT /auth/keys stores a key and fingerprints it', async () => {
+  test('PUT /auth/keys is gone and never writes a key', async () => {
     const reg = await signup(app, 'keyuser');
-    const spki = fakeSpki();
     const res = await request(app)
       .put('/api/auth/keys')
       .set('Authorization', `Bearer ${reg.token}`)
-      .send({ spki });
-    assert.equal(res.status, 201);
-    assert.equal(res.body.fingerprint, spkiFingerprint(spki));
-    const user = await User.findOne({ username: 'keyuser' });
-    assert.equal(user.activeKey.fingerprint, spkiFingerprint(spki));
+      .send({ spki: fakeSpki() });
+    assert.equal(res.status, 410);
+    const user = await User.findOne({ username: 'keyuser' }).lean();
+    assert.equal(user.activeKey, undefined);
   });
 
-  test('PUT /auth/keys rejects a non-base64 payload', async () => {
+  test('PUT /auth/keys returns 410 even for a malformed payload', async () => {
     const reg = await signup(app, 'keybad');
     const res = await request(app)
       .put('/api/auth/keys')
       .set('Authorization', `Bearer ${reg.token}`)
       .send({ spki: 'not base64!!!' });
-    assert.equal(res.status, 400);
+    assert.equal(res.status, 410);
+    const user = await User.findOne({ username: 'keybad' }).lean();
+    assert.equal(user.activeKey, undefined);
   });
 
   test('google login is 501 when not configured', async () => {

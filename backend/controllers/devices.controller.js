@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
 import { Device } from '../models/Device.js';
 import { Pairing } from '../models/Pairing.js';
 import { PushSubscription } from '../models/PushSubscription.js';
 import { User } from '../models/User.js';
+import { Verification } from '../models/Verification.js';
 import {
   parseSpki,
   fingerprintSpki,
@@ -12,9 +14,16 @@ import {
   validateDeviceListDelta,
   deviceListCanonical
 } from '../utils/deviceCrypto.js';
-import { issueChallenge, consumeChallenge, consumeBootstrapToken } from '../utils/bootstrap.js';
+import {
+  issueChallenge,
+  consumeChallenge,
+  consumeBootstrapToken,
+  consumeReauthNonce
+} from '../utils/bootstrap.js';
 import { publicIdentity, validateIdentityPayload } from '../utils/identity.js';
 import { storeStatement, currentStatement, assertOneDelta, DeviceListError } from '../utils/deviceLists.js';
+import { signToken } from '../utils/token.js';
+import { verifyGoogleCredential, GoogleAuthError } from '../utils/google.js';
 import { profilePeers } from './users.controller.js';
 
 const PENDING_CAP = 3;
@@ -184,6 +193,126 @@ function validateDeviceListPayload(deviceList, statementSignature) {
   return null;
 }
 
+// Validates the identity + device + epoch-1 signed list carried by bootstrap and
+// reset. Returns `{ error }` or the parsed public bundle.
+function parseNewIdentityBundle(userId, body) {
+  const identityError = validateIdentityPayload(body.identity);
+  if (identityError) return { error: identityError };
+
+  const deviceError = validateDevicePayload(body.device);
+  if (deviceError) return { error: deviceError };
+
+  const listError = validateDeviceListPayload(body.deviceList, body.statementSignature);
+  if (listError) return { error: listError };
+
+  const statement = body.deviceList;
+  const signature = body.statementSignature;
+  const identity = { userId, ...body.identity };
+
+  try {
+    parseSpki(identity.masterSpki, 'ecdsa');
+    parseSpki(identity.selfSigningSpki, 'ecdsa');
+    parseSpki(identity.userSigningSpki, 'ecdsa');
+    parseSpki(body.device.messageSpki, 'rsa');
+    parseSpki(body.device.signSpki, 'ecdsa');
+  } catch {
+    return { error: 'Invalid identity or device key' };
+  }
+
+  if (
+    fingerprintSpki(identity.masterSpki) !== identity.masterFingerprint ||
+    fingerprintSpki(identity.selfSigningSpki) !== identity.selfSigningFingerprint ||
+    fingerprintSpki(identity.userSigningSpki) !== identity.userSigningFingerprint
+  ) {
+    return { error: 'Identity fingerprint mismatch' };
+  }
+
+  if (!verifyRoleCert(identity, 'self-signing') || !verifyRoleCert(identity, 'user-signing')) {
+    return { error: 'Invalid role certificate' };
+  }
+
+  if (
+    !verifyDeviceCert(identity, {
+      userId,
+      deviceId: body.device.deviceId,
+      messageSpki: body.device.messageSpki,
+      signSpki: body.device.signSpki,
+      certificate: body.device.certificate
+    })
+  ) {
+    return { error: 'Invalid device certificate' };
+  }
+
+  if (statement.userId !== userId) return { error: 'Device list userId mismatch' };
+  if (!verifyDeviceList(statement, signature, identity.masterSpki)) {
+    return { error: 'Invalid device list signature' };
+  }
+  const delta = validateDeviceListDelta(null, statement, {
+    type: 'add',
+    deviceId: body.device.deviceId
+  });
+  if (!delta.ok) return { error: delta.error };
+
+  const messageFingerprint = fingerprintSpki(body.device.messageSpki);
+  const signFingerprint = fingerprintSpki(body.device.signSpki);
+  const listed = statement.devices[0];
+  if (listed.messageFingerprint !== messageFingerprint || listed.signFingerprint !== signFingerprint) {
+    return { error: 'Device list does not match the device' };
+  }
+
+  return { identity, statement, signature, messageFingerprint, signFingerprint };
+}
+
+function identityDocument(identity) {
+  return {
+    masterSpki: identity.masterSpki,
+    masterFingerprint: identity.masterFingerprint,
+    selfSigningSpki: identity.selfSigningSpki,
+    selfSigningFingerprint: identity.selfSigningFingerprint,
+    selfSigningCert: identity.selfSigningCert,
+    userSigningSpki: identity.userSigningSpki,
+    userSigningFingerprint: identity.userSigningFingerprint,
+    userSigningCert: identity.userSigningCert
+  };
+}
+
+// Fresh re-auth for account-level actions (D23). Password accounts prove the
+// password; Google accounts must present a fresh ID token bound to a live
+// server nonce. confirmUsername is never authentication.
+async function freshReauth(req) {
+  const body = req.body || {};
+
+  if (req.user.passwordHash) {
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!(await bcrypt.compare(password, req.user.passwordHash))) {
+      return { status: 401, error: 'Password is incorrect' };
+    }
+    return null;
+  }
+
+  if (!req.user.googleId) {
+    return { status: 400, error: 'Re-authentication is not available for this account' };
+  }
+  if (typeof body.googleCredential !== 'string' || body.googleCredential.length === 0) {
+    return { status: 401, error: 'A fresh Google credential is required' };
+  }
+
+  let verified;
+  try {
+    verified = await verifyGoogleCredential(body.googleCredential, {
+      nonce: true,
+      expectedGoogleId: req.user.googleId
+    });
+  } catch (err) {
+    if (err instanceof GoogleAuthError) return { status: err.status, error: err.message };
+    throw err;
+  }
+  if (!(await consumeReauthNonce(req.userId, verified.nonce))) {
+    return { status: 401, error: 'Re-authentication required' };
+  }
+  return null;
+}
+
 // An already-bootstrapped account: an identical retry is 200, anything else 409.
 async function respondToRetry(req, res, user) {
   const body = req.body || {};
@@ -238,70 +367,10 @@ export async function bootstrapIdentity(req, res) {
 
   const body = req.body || {};
 
-  const identityError = validateIdentityPayload(body.identity);
-  if (identityError) return res.status(400).json({ error: identityError });
+  const bundle = parseNewIdentityBundle(userId, body);
+  if (bundle.error) return res.status(400).json({ error: bundle.error });
 
-  const deviceError = validateDevicePayload(body.device);
-  if (deviceError) return res.status(400).json({ error: deviceError });
-
-  const listError = validateDeviceListPayload(body.deviceList, body.statementSignature);
-  if (listError) return res.status(400).json({ error: listError });
-
-  const statement = body.deviceList;
-  const signature = body.statementSignature;
-
-  const identity = { userId, ...body.identity };
-  try {
-    parseSpki(identity.masterSpki, 'ecdsa');
-    parseSpki(identity.selfSigningSpki, 'ecdsa');
-    parseSpki(identity.userSigningSpki, 'ecdsa');
-    parseSpki(body.device.messageSpki, 'rsa');
-    parseSpki(body.device.signSpki, 'ecdsa');
-  } catch {
-    return res.status(400).json({ error: 'Invalid identity or device key' });
-  }
-
-  if (
-    fingerprintSpki(identity.masterSpki) !== identity.masterFingerprint ||
-    fingerprintSpki(identity.selfSigningSpki) !== identity.selfSigningFingerprint ||
-    fingerprintSpki(identity.userSigningSpki) !== identity.userSigningFingerprint
-  ) {
-    return res.status(400).json({ error: 'Identity fingerprint mismatch' });
-  }
-
-  if (!verifyRoleCert(identity, 'self-signing') || !verifyRoleCert(identity, 'user-signing')) {
-    return res.status(400).json({ error: 'Invalid role certificate' });
-  }
-
-  const deviceForCert = {
-    userId,
-    deviceId: body.device.deviceId,
-    messageSpki: body.device.messageSpki,
-    signSpki: body.device.signSpki,
-    certificate: body.device.certificate
-  };
-  if (!verifyDeviceCert(identity, deviceForCert)) {
-    return res.status(400).json({ error: 'Invalid device certificate' });
-  }
-
-  if (statement.userId !== userId) {
-    return res.status(400).json({ error: 'Device list userId mismatch' });
-  }
-  if (!verifyDeviceList(statement, signature, identity.masterSpki)) {
-    return res.status(400).json({ error: 'Invalid device list signature' });
-  }
-  const delta = validateDeviceListDelta(null, statement, {
-    type: 'add',
-    deviceId: body.device.deviceId
-  });
-  if (!delta.ok) return res.status(400).json({ error: delta.error });
-
-  const messageFingerprint = fingerprintSpki(body.device.messageSpki);
-  const signFingerprint = fingerprintSpki(body.device.signSpki);
-  const listed = statement.devices[0];
-  if (listed.messageFingerprint !== messageFingerprint || listed.signFingerprint !== signFingerprint) {
-    return res.status(400).json({ error: 'Device list does not match the device' });
-  }
+  const { identity, statement, signature, messageFingerprint, signFingerprint } = bundle;
 
   if (user.activeKey) {
     if (messageFingerprint !== user.activeKey.fingerprint) {
@@ -333,16 +402,7 @@ export async function bootstrapIdentity(req, res) {
     { new: true, upsert: true, setDefaultsOnInsert: true }
   ).lean();
 
-  const identityDoc = {
-    masterSpki: identity.masterSpki,
-    masterFingerprint: identity.masterFingerprint,
-    selfSigningSpki: identity.selfSigningSpki,
-    selfSigningFingerprint: identity.selfSigningFingerprint,
-    selfSigningCert: identity.selfSigningCert,
-    userSigningSpki: identity.userSigningSpki,
-    userSigningFingerprint: identity.userSigningFingerprint,
-    userSigningCert: identity.userSigningCert
-  };
+  const identityDoc = identityDocument(identity);
 
   await User.updateOne(
     { _id: userId },
@@ -353,6 +413,86 @@ export async function bootstrapIdentity(req, res) {
   );
 
   res.status(201).json({
+    identity: identityDoc,
+    device: publicDevice(deviceDoc),
+    deviceList: { statement, signature, epoch: statement.epoch }
+  });
+}
+
+// Identity reset: fresh re-auth, a brand-new identity/device key set, and a
+// full revocation of the old trust state. Used when every certified device is
+// lost or a key is believed compromised; contacts must re-verify the new root.
+export async function resetIdentity(req, res) {
+  const body = req.body || {};
+
+  const reauthError = await freshReauth(req);
+  if (reauthError) return res.status(reauthError.status).json({ error: reauthError.error });
+
+  const bundle = parseNewIdentityBundle(req.userId, body);
+  if (bundle.error) return res.status(400).json({ error: bundle.error });
+
+  const { identity, statement, signature, messageFingerprint, signFingerprint } = bundle;
+  if (
+    await Device.exists({
+      userId: req.userId,
+      $or: [{ messageFingerprint }, { signFingerprint }]
+    })
+  ) {
+    return res.status(409).json({ error: 'Reset device keys must be new' });
+  }
+
+  const identityDoc = identityDocument(identity);
+
+  // Retire the old trust root first, then install the new device and identity.
+  // Every device row (certified and pending) is kept for attribution.
+  await Device.updateMany(
+    { userId: req.userId, status: { $ne: 'revoked' } },
+    { $set: { status: 'revoked' }, $unset: { expiresAt: 1 } }
+  );
+  await Pairing.deleteMany({ userId: req.userId });
+  await Verification.deleteMany({ $or: [{ userId: req.userId }, { peerId: req.userId }] });
+
+  const deviceDoc = await Device.findOneAndUpdate(
+    { userId: req.userId, deviceId: body.device.deviceId },
+    {
+      $set: {
+        name: normalizeName(body.device.name),
+        messageSpki: body.device.messageSpki,
+        messageFingerprint,
+        signSpki: body.device.signSpki,
+        signFingerprint,
+        certificate: body.device.certificate,
+        status: 'certified',
+        certifiedEpoch: 1,
+        lastSeenAt: new Date()
+      },
+      $unset: { expiresAt: 1, revokedEpoch: 1 }
+    },
+    { new: true, upsert: true, setDefaultsOnInsert: true }
+  ).lean();
+
+  const user = await User.findOneAndUpdate(
+    { _id: req.userId },
+    {
+      $set: {
+        identity: identityDoc,
+        deviceList: { statement, signature, epoch: statement.epoch },
+        activeKey: {
+          spki: body.device.messageSpki,
+          fingerprint: messageFingerprint,
+          updatedAt: new Date()
+        }
+      },
+      $unset: { bootstrap: 1 },
+      $inc: { tokenVersion: 1 }
+    },
+    { new: true }
+  ).lean();
+
+  req.app.get('io')?.in(`user:${req.userId}`).disconnectSockets(true);
+
+  res.json({
+    token: signToken(req.userId, user.tokenVersion),
     identity: identityDoc,
     device: publicDevice(deviceDoc),
     deviceList: { statement, signature, epoch: statement.epoch }

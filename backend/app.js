@@ -149,6 +149,22 @@ export function createApp(overrides = {}) {
     legacyHeaders: false,
     skip: () => cfg.isTest && !cfg.testRatelimit
   });
+  const identityResetLimiter = rateLimit({
+    windowMs: 24 * 60 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 3,
+    keyGenerator: (req) => String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
+  const accountDeleteLimiter = rateLimit({
+    windowMs: 24 * 60 * 60_000,
+    limit: cfg.testRatelimit ? 2 : 3,
+    keyGenerator: (req) => String(req.userId),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => cfg.isTest && !cfg.testRatelimit
+  });
   const deviceRenameLimiter = rateLimit({
     windowMs: 60 * 60_000,
     limit: cfg.testRatelimit ? 2 : 60,
@@ -267,7 +283,7 @@ export function createApp(overrides = {}) {
   api.delete('/users/:id/block', requireAuth, users.unblockUser);
   api.post('/users/:id/remove', requireAuth, users.removeConnection);
   api.patch('/account', requireAuth, users.updateAccount);
-  api.delete('/account', requireAuth, users.deleteAccount);
+  api.delete('/account', requireAuth, accountDeleteLimiter, users.deleteAccount);
 
   api.post('/invites', requireAuth, inviteCreateLimiter, invites.createInvite);
   api.post('/invites/preview', invitePreviewLimiter, optionalAuth, invites.previewInvite);
@@ -332,6 +348,7 @@ export function createApp(overrides = {}) {
   api.post('/identity/challenge', requireAuth, identityChallengeLimiter, devices.createBootstrapChallenge);
   api.post('/identity/reauth-challenge', requireAuth, identityChallengeLimiter, devices.createReauthChallenge);
   api.post('/identity/bootstrap', requireAuth, identityBootstrapLimiter, devices.bootstrapIdentity);
+  api.post('/identity/reset', requireAuth, identityResetLimiter, devices.resetIdentity);
 
   app.use('/api', api);
 

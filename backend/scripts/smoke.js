@@ -9,6 +9,7 @@ process.env.NODE_ENV = 'test';
 
 const { createApp } = await import('../app.js');
 const { default: initSockets } = await import('../sockets/index.js');
+const { User } = await import('../models/User.js');
 import config from '../config/index.js';
 
 const base = (port, path) => `http://127.0.0.1:${port}${path}`;
@@ -56,8 +57,17 @@ async function main() {
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify({ spki: crypto.randomBytes(294).toString('base64') })
       });
-    check('alice key stored', (await putKey(alice.token)).status === 201);
-    check('bob key stored', (await putKey(bob.token)).status === 201);
+    check('legacy key upload is gone', (await putKey(alice.token)).status === 410);
+
+    // The pre-identity message path still reads User.activeKey; seed it directly.
+    const seedKey = async (user) => {
+      const spki = crypto.randomBytes(294).toString('base64');
+      const fingerprint = crypto.createHash('sha256').update(Buffer.from(spki, 'base64')).digest('hex');
+      const result = await User.updateOne({ _id: user.user.id }, { $set: { activeKey: { spki, fingerprint } } });
+      check('legacy key seeded', result.matchedCount === 1);
+    };
+    await seedKey(alice);
+    await seedKey(bob);
 
     const createdInvite = await fetch(api(port, '/invites'), {
       method: 'POST',

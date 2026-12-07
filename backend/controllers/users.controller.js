@@ -7,6 +7,8 @@ import { Connection } from '../models/Connection.js';
 import { Block } from '../models/Block.js';
 import { PushSubscription } from '../models/PushSubscription.js';
 import { canAccessPeer, connectionPair, hiddenPeerIds } from '../utils/access.js';
+import { consumeReauthNonce } from '../utils/bootstrap.js';
+import { verifyGoogleCredential, GoogleAuthError } from '../utils/google.js';
 import { sanitizeAvatar, validateUsername } from './auth.controller.js';
 
 function profileFor(user) {
@@ -175,13 +177,34 @@ export async function updateAccount(req, res) {
 }
 
 export async function deleteAccount(req, res) {
+  const body = req.body || {};
+
+  // Deletion needs the same fresh re-auth as identity reset; typing the
+  // username is not authentication (D23).
   if (req.user.passwordHash) {
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const password = typeof body.password === 'string' ? body.password : '';
     if (!(await bcrypt.compare(password, req.user.passwordHash))) {
       return res.status(401).json({ error: 'Password is incorrect' });
     }
-  } else if (req.body?.confirmUsername !== req.user.username) {
-    return res.status(400).json({ error: 'Type your username to confirm deletion' });
+  } else if (req.user.googleId) {
+    if (typeof body.googleCredential !== 'string' || body.googleCredential.length === 0) {
+      return res.status(401).json({ error: 'A fresh Google credential is required' });
+    }
+    let verified;
+    try {
+      verified = await verifyGoogleCredential(body.googleCredential, {
+        nonce: true,
+        expectedGoogleId: req.user.googleId
+      });
+    } catch (err) {
+      if (err instanceof GoogleAuthError) return res.status(err.status).json({ error: err.message });
+      throw err;
+    }
+    if (!(await consumeReauthNonce(req.userId, verified.nonce))) {
+      return res.status(401).json({ error: 'Re-authentication required' });
+    }
+  } else {
+    return res.status(400).json({ error: 'Re-authentication is not available for this account' });
   }
 
   await Invite.deleteMany({ $or: [{ creatorId: req.userId }, { usedBy: req.userId }] });

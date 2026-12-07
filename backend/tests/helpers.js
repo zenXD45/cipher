@@ -3,6 +3,8 @@ import mongoose from 'mongoose';
 import request from 'supertest';
 import { createApp } from '../app.js';
 import { Message } from '../models/Message.js';
+import { User } from '../models/User.js';
+import { verifyToken } from '../utils/token.js';
 
 export const TEST_DB_URL =
   process.env.TEST_MONGODB_URL || 'mongodb://127.0.0.1:27017/cipher_test';
@@ -51,13 +53,18 @@ export async function login(app, username, password = 'Password-1234') {
   return res.body;
 }
 
+// Seeds the legacy activeKey directly: PUT /auth/keys is gone (410), but the
+// pre-identity message tests still need a recipient key to seal against.
 export async function attachKey(app, token, spki = fakeSpki()) {
-  const res = await request(app)
-    .put('/api/auth/keys')
-    .set('Authorization', `Bearer ${token}`)
-    .send({ spki });
-  if (res.status !== 201) throw new Error(`attach key failed: ${res.status} ${res.body?.error}`);
-  return res.body;
+  const payload = verifyToken(token);
+  if (!payload) throw new Error('attach key failed: invalid token');
+  const fingerprint = spkiFingerprint(spki);
+  const result = await User.updateOne(
+    { _id: payload.sub },
+    { $set: { activeKey: { spki, fingerprint, updatedAt: new Date() } } }
+  );
+  if (result.matchedCount !== 1) throw new Error('attach key failed: no such user');
+  return { spki, fingerprint };
 }
 
 export function sha256(value) {

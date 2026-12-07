@@ -101,6 +101,55 @@ describe('account security', () => {
     await new Promise((r) => server.close(r));
   });
 
+  test('logout disconnects the live socket', async () => {
+    const app = makeApp();
+    const server = http.createServer(app);
+    const io = new Server(server, { cors: { origin: '*' } });
+    app.set('io', io);
+    initSockets(io);
+    const port = await listen(server);
+
+    const alice = await signup(app, 'socklogout');
+    const client = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
+    await new Promise((r) => client.on('connect', r));
+    const closed = new Promise((r) => client.on('disconnect', r));
+
+    const out = await request(app)
+      .post('/api/auth/logout')
+      .set('Authorization', `Bearer ${alice.token}`);
+    assert.equal(out.status, 200);
+    await closed;
+
+    client.close();
+    await new Promise((r) => io.close(r));
+    await new Promise((r) => server.close(r));
+  });
+
+  test('password change disconnects the live socket', async () => {
+    const app = makeApp();
+    const server = http.createServer(app);
+    const io = new Server(server, { cors: { origin: '*' } });
+    app.set('io', io);
+    initSockets(io);
+    const port = await listen(server);
+
+    const alice = await signup(app, 'sockpwchange');
+    const client = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
+    await new Promise((r) => client.on('connect', r));
+    const closed = new Promise((r) => client.on('disconnect', r));
+
+    const changed = await request(app)
+      .put('/api/auth/password')
+      .set('Authorization', `Bearer ${alice.token}`)
+      .send({ currentPassword: 'Password-1234', newPassword: 'New-Password-1234' });
+    assert.equal(changed.status, 200);
+    await closed;
+
+    client.close();
+    await new Promise((r) => io.close(r));
+    await new Promise((r) => server.close(r));
+  });
+
   test('delete account removes the user and their messages', async () => {
     const app = makeApp();
     const alice = await signup(app, 'deletea');

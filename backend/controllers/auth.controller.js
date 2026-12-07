@@ -2,7 +2,7 @@ import bcrypt from 'bcryptjs';
 import { User } from '../models/User.js';
 import { signToken } from '../utils/token.js';
 import { issueBootstrapToken } from '../utils/bootstrap.js';
-import config from '../config/index.js';
+import { verifyGoogleCredential, GoogleAuthError } from '../utils/google.js';
 
 const BCRYPT_ROUNDS = 10;
 
@@ -148,36 +148,16 @@ export async function storeKey(_req, res) {
 }
 
 export async function googleLogin(req, res) {
-  if (!config.googleClientId || !config.googleClientSecret) {
-    return res.status(501).json({ error: 'Google sign-in is not configured on this server' });
-  }
   const token = req.body?.credential || req.body?.idToken;
-  if (!token) return res.status(400).json({ error: 'Google credential is required' });
 
-  let profile;
+  let verified;
   try {
-    const response = await fetch('https://oauth2.googleapis.com/tokeninfo', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ id_token: token })
-    });
-    if (!response.ok) return res.status(401).json({ error: 'Google rejected the credential' });
-    profile = await response.json();
-  } catch {
-    return res.status(502).json({ error: 'Could not reach Google' });
+    verified = await verifyGoogleCredential(token);
+  } catch (err) {
+    if (err instanceof GoogleAuthError) return res.status(err.status).json({ error: err.message });
+    throw err;
   }
-
-  if (profile.aud !== config.googleClientId) {
-    return res.status(401).json({ error: 'Credential is for a different application' });
-  }
-  if (profile.email_verified !== true && profile.email_verified !== 'true') {
-    return res.status(401).json({ error: 'Google account email is not verified' });
-  }
-  if (profile.iss && profile.iss !== 'accounts.google.com' && profile.iss !== 'https://accounts.google.com') {
-    return res.status(401).json({ error: 'Credential was not issued by Google' });
-  }
-  const email = String(profile.email || '').toLowerCase();
-  const googleId = String(profile.sub);
+  const { email, googleId } = verified;
 
   let user = await User.findOne({ googleId });
   if (!user) {
@@ -210,6 +190,7 @@ export async function googleLogin(req, res) {
 
 export async function logout(req, res) {
   await User.updateOne({ _id: req.userId }, { $inc: { tokenVersion: 1 } });
+  req.app.get('io')?.in(`user:${req.userId}`).disconnectSockets(true);
   res.json({ ok: true });
 }
 
@@ -229,5 +210,6 @@ export async function changePassword(req, res) {
   const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
   const tokenVersion = (req.user.tokenVersion || 0) + 1;
   await User.updateOne({ _id: req.userId }, { $set: { passwordHash }, $inc: { tokenVersion: 1 } });
+  req.app.get('io')?.in(`user:${req.userId}`).disconnectSockets(true);
   res.json({ token: signToken(req.userId, tokenVersion) });
 }

@@ -101,3 +101,24 @@ export async function consumeChallenge(userId, purpose, challengeId, plaintext) 
   ).lean();
   return Boolean(challenge);
 }
+
+// The re-auth nonce travels inside a Google ID token, so the client cannot
+// name the challenge row. Consume it by its hash for this user.
+export async function consumeReauthNonce(userId, nonce) {
+  if (typeof nonce !== 'string') return false;
+  const bytes = Buffer.from(nonce, 'base64url');
+  if (bytes.length !== 32) return false;
+
+  const challenge = await Challenge.findOneAndUpdate(
+    {
+      userId,
+      purpose: 'google-reauth',
+      nonceHash: sha256Hex(bytes),
+      usedAt: null,
+      expiresAt: { $gt: new Date() }
+    },
+    { $set: { usedAt: new Date() } },
+    { new: true }
+  ).lean();
+  return Boolean(challenge);
+}

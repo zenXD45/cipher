@@ -9,6 +9,7 @@ import {
   closeTestDb,
   makeApp,
   signup,
+  attachKey,
   fakeSpki,
   randBytes,
   sealedOverload,
@@ -17,6 +18,9 @@ import {
 } from './helpers.js';
 import initSockets from '../sockets/index.js';
 import { User } from '../models/User.js';
+import { Device } from '../models/Device.js';
+import { makeIdentity, makeDevice, makeDeviceList, signRequest } from './deviceFixtures.js';
+import { storeStatement } from '../utils/deviceLists.js';
 
 async function listen(server) {
   await new Promise((resolve) => server.listen(0, resolve));
@@ -48,12 +52,8 @@ describe('sockets', () => {
     const bob = await signup(app, 'sockb');
     await connectPair(app, alice, bob);
 
-    // bob must have a key for alice to message him; give bob one
-    await fetch(`http://127.0.0.1:${port}/api/auth/keys`, {
-      method: 'PUT',
-      headers: { authorization: `Bearer ${bob.token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ spki: fakeSpki() })
-    });
+    // bob must have a key for alice to message him; seed the legacy mirror
+    await attachKey(app, bob.token, fakeSpki());
 
     const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
     const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
@@ -207,11 +207,7 @@ describe('sockets', () => {
     const bob = await signup(app, 'liveb');
     await connectPair(app, alice, bob);
     const bobSpki = fakeSpki();
-    await fetch(`http://127.0.0.1:${port}/api/auth/keys`, {
-      method: 'PUT',
-      headers: { authorization: `Bearer ${bob.token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ spki: bobSpki })
-    });
+    await attachKey(app, bob.token, bobSpki);
 
     const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
     const clientB = ioc(`http://127.0.0.1:${port}`, { auth: { token: bob.token } });
@@ -256,7 +252,7 @@ describe('sockets', () => {
     await new Promise((r) => server.close(r));
   });
 
-  test('key rotation reaches peers once, never strangers, and skips unchanged re-uploads', async () => {
+  test('device revocation notifies peers once, never strangers, and legacy key upload is gone', async () => {
     const app = makeApp();
     const server = http.createServer(app);
     const io = new Server(server, { cors: { origin: '*' } });
@@ -264,17 +260,45 @@ describe('sockets', () => {
     initSockets(io);
     const port = await listen(server);
 
-    const alice = await signup(app, 'key-a');
-    const bob = await signup(app, 'key-b');
-    const stranger = await signup(app, 'key-c');
+    const alice = await signup(app, 'dev-key-a');
+    const bob = await signup(app, 'dev-key-b');
+    const stranger = await signup(app, 'dev-key-c');
     await connectPair(app, alice, bob);
 
-    const firstSpki = fakeSpki();
-    const initial = await request(app)
+    // The old client key-rotation call is gone and writes nothing.
+    const legacy = await request(app)
       .put('/api/auth/keys')
       .set('Authorization', `Bearer ${bob.token}`)
-      .send({ spki: firstSpki });
-    assert.equal(initial.status, 201);
+      .send({ spki: fakeSpki() });
+    assert.equal(legacy.status, 410);
+
+    const userId = bob.user.id;
+    const identityResult = makeIdentity(userId);
+    const approver = makeDevice(userId, identityResult, 'Primary');
+    const firstList = makeDeviceList(userId, identityResult, [approver], 1);
+    const boot = await request(app)
+      .post('/api/identity/bootstrap')
+      .set('Authorization', `Bearer ${bob.token}`)
+      .send({
+        bootstrapToken: bob.bootstrapToken,
+        identity: (({ userId: _ignored, ...rest }) => rest)(identityResult.identity),
+        device: {
+          deviceId: approver.device.deviceId,
+          name: 'Primary',
+          messageSpki: approver.device.messageSpki,
+          signSpki: approver.device.signSpki,
+          certificate: approver.device.certificate
+        },
+        deviceList: firstList.statement,
+        statementSignature: firstList.signature
+      });
+    assert.equal(boot.status, 201);
+
+    const second = makeDevice(userId, identityResult, 'Second');
+    second.device.certifiedEpoch = 2;
+    await Device.create({ ...second.device });
+    const secondList = makeDeviceList(userId, identityResult, [approver, second], 2);
+    await storeStatement(userId, secondList.statement, secondList.signature);
 
     const clientA = ioc(`http://127.0.0.1:${port}`, { auth: { token: alice.token } });
     const clientC = ioc(`http://127.0.0.1:${port}`, { auth: { token: stranger.token } });
@@ -288,33 +312,44 @@ describe('sockets', () => {
     clientA.on('profile:update', (event) => heard.push(event));
     clientC.on('profile:update', (event) => strangerHeard.push(event));
 
-    try {
-      const rotatedSpki = fakeSpki();
-      const firstEvent = new Promise((r) => clientA.once('profile:update', r));
-      const rotated = await request(app)
-        .put('/api/auth/keys')
+    const revokeList = makeDeviceList(
+      userId,
+      identityResult,
+      [approver, { device: { ...second.device, status: 'revoked' } }],
+      3
+    );
+    const body = { deviceList: revokeList.statement, statementSignature: revokeList.signature };
+    const raw = JSON.stringify(body);
+    const path = `/api/devices/${second.device.deviceId}`;
+    const revoke = () =>
+      request(app)
+        .delete(path)
         .set('Authorization', `Bearer ${bob.token}`)
-        .send({ spki: rotatedSpki });
-      assert.equal(rotated.status, 201);
+        .set(signRequest(approver, 'DELETE', path, raw))
+        .set('content-type', 'application/json')
+        .send(raw);
 
-      const event = await Promise.race([firstEvent, new Promise((r) => setTimeout(() => r(null), 2000))]);
-      assert.ok(event, 'connected peer should receive the new key');
-      assert.equal(event.id, bob.user.id);
+    try {
+      const firstEvent = new Promise((r) => clientA.once('profile:update', r));
+      assert.equal((await revoke()).status, 200);
+
+      const event = await Promise.race([
+        firstEvent,
+        new Promise((r) => setTimeout(() => r(null), 2000))
+      ]);
+      assert.ok(event, 'connected peer should receive the device-list change');
+      assert.equal(event.id, userId);
       assert.equal(event.username, bob.user.username);
       assert.equal(event.avatar, '');
-      assert.equal(event.publicKey.spki, rotatedSpki);
-      assert.equal(event.publicKey.fingerprint, spkiFingerprint(rotatedSpki));
+      assert.equal(event.identity.masterFingerprint, identityResult.identity.masterFingerprint);
+      assert.equal(event.deviceList.epoch, 3);
 
       await new Promise((r) => setTimeout(r, 250));
-      assert.equal(strangerHeard.length, 0, 'stranger must not receive key updates');
+      assert.equal(strangerHeard.length, 0, 'stranger must not receive device updates');
 
-      const duplicate = await request(app)
-        .put('/api/auth/keys')
-        .set('Authorization', `Bearer ${bob.token}`)
-        .send({ spki: rotatedSpki });
-      assert.equal(duplicate.status, 201);
+      assert.equal((await revoke()).status, 409);
       await new Promise((r) => setTimeout(r, 300));
-      assert.equal(heard.length, 1, 're-uploading the same key must not emit again');
+      assert.equal(heard.length, 1, 'a replayed revoke must not emit again');
     } finally {
       clientA.close();
       clientC.close();
