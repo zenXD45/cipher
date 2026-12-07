@@ -15,8 +15,10 @@ import {
   markPeerIdentitySeen,
   missingPeerDeviceIds,
   peerIdentitySeen,
+  verificationCanonical,
   verifiedPeerDevices,
-  verifyPeerProfile
+  verifyPeerProfile,
+  verifyVerificationRow
 } from '../src/lib/peerTrust.js';
 
 const USER_ID = '64b000000000000000000001';
@@ -356,4 +358,89 @@ test('a changed master fingerprint blocks until the user accepts it', async () =
 
   assert.equal(result.ok, false);
   assert.equal(result.reason, 'identity-changed');
+});
+
+test('the verification canonical binds account, peer MSK, signer and certified epoch', () => {
+  const spki = 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE';
+  const canonical = verificationCanonical({
+    userId: USER_ID,
+    peerId: PEER_ID,
+    peerMasterSpki: spki,
+    signerDeviceId: 'device-a',
+    deviceEpoch: 2
+  });
+
+  const encode = (value) => `${new TextEncoder().encode(value).length}:${value}`;
+  assert.equal(
+    canonical,
+    ['cipher-user-verify-v1', USER_ID, PEER_ID, spki, 'device-a', '2'].map(encode).join('')
+  );
+  assert.notEqual(
+    canonical,
+    verificationCanonical({
+      userId: USER_ID,
+      peerId: PEER_ID,
+      peerMasterSpki: spki,
+      signerDeviceId: 'device-a',
+      deviceEpoch: 3
+    })
+  );
+});
+
+test('a verification row must be the own USK signature from a certified signer', async () => {
+  const own = await generateIdentityKeys();
+  const peer = await generateIdentityKeys();
+  const peerMasterFingerprint = await fingerprint(peer.master.publicKey);
+  const pin = {
+    masterFingerprint: peerMasterFingerprint,
+    identity: { masterSpki: peer.master.publicKey }
+  };
+  const signed = verificationCanonical({
+    userId: USER_ID,
+    peerId: PEER_ID,
+    peerMasterSpki: peer.master.publicKey,
+    signerDeviceId: 'device-a',
+    deviceEpoch: 2
+  });
+  const row = {
+    peerId: PEER_ID,
+    peerMasterFingerprint,
+    signerDeviceId: 'device-a',
+    deviceEpoch: 2,
+    signature: await signCanonical(own.userSigning.privateKey, signed)
+  };
+  const context = {
+    userId: USER_ID,
+    uskSpki: own.userSigning.publicKey,
+    certifiedSigners: new Set(['device-a'])
+  };
+
+  assert.equal(await verifyVerificationRow(row, pin, context), true);
+
+  // The signer must still be certified in our own signed list.
+  assert.equal(
+    await verifyVerificationRow(row, pin, { ...context, certifiedSigners: new Set(['device-b']) }),
+    false
+  );
+
+  // A tampered epoch or signature no longer verifies.
+  assert.equal(await verifyVerificationRow({ ...row, deviceEpoch: 3 }, pin, context), false);
+  const flipped = row.signature.slice(0, -4) + (row.signature.endsWith('AAAA') ? 'BBBB' : 'AAAA');
+  assert.equal(await verifyVerificationRow({ ...row, signature: flipped }, pin, context), false);
+
+  // A row signed by the peer's USK is not ours and must be rejected.
+  assert.equal(
+    await verifyVerificationRow(
+      { ...row, signature: await signCanonical(peer.userSigning.privateKey, signed) },
+      pin,
+      context
+    ),
+    false
+  );
+
+  // The peer fingerprint in the row must match the pin.
+  assert.equal(
+    await verifyVerificationRow({ ...row, peerMasterFingerprint: 'a'.repeat(64) }, pin, context),
+    false
+  );
 });

@@ -581,12 +581,65 @@ async function run(browser) {
     /verified this device before the upgrade/i.test(safetyText) &&
       (await pageA.$eval('.chat-verify', (node) => node.textContent.trim())) === 'Verify'
   );
+  await pageA.click('.safety-verify');
+  await waitFor(
+    pageA,
+    () => pageA.evaluate(() => document.querySelector('.chat-verify')?.textContent.trim() === 'Verified'),
+    5000,
+    'verified chip after confirming the MSK'
+  );
+  const syncedRow = await waitFor(
+    pageA,
+    async () => {
+      const token = await pageA.evaluate(() => localStorage.getItem('cipher:token'));
+      const data = await (
+        await fetch(`${BASE}/api/verifications`, { headers: { Authorization: `Bearer ${token}` } })
+      ).json();
+      return (data.verifications ?? []).find(
+        (row) => String(row.peerId) === seeded.verifiedPeerId
+      ) || null;
+    },
+    10000,
+    'synced verification row'
+  );
+  check(
+    'verification uploads a USK signature for the pinned peer',
+    syncedRow.peerMasterFingerprint === seeded.masterFingerprint &&
+      /^[0-9a-f]{32}$/.test(syncedRow.signerDeviceId) &&
+      typeof syncedRow.signature === 'string' &&
+      syncedRow.signature.length > 0,
+    JSON.stringify(syncedRow)
+  );
+  await pageA.click('.safety-dialog button[aria-label="Close"]');
+  await waitFor(pageA, () => pageA.evaluate(() => !document.querySelector('.safety-dialog')), 4000, 'safety dialog closed');
+  await pageA.click('.chat-verify');
+  await waitFor(pageA, () => pageA.$('.safety-dialog .safety-number'), 5000, 'safety dialog reopened');
+  const reverifiedText = await pageA.evaluate(
+    () => document.querySelector('.safety-dialog')?.innerText || ''
+  );
+  check(
+    'the pre-upgrade note is gone after verifying the new MSK',
+    !/verified this device before the upgrade/i.test(reverifiedText),
+    reverifiedText
+  );
   await pageA.click('.safety-dialog button[aria-label="Close"]');
   await waitFor(pageA, () => pageA.evaluate(() => !document.querySelector('.safety-dialog')), 4000, 'safety dialog closed');
 
   step = 'identity reset applies the fresh device';
   await pageA.click('button[aria-label="Settings"]');
   await waitFor(pageA, () => pageA.$('.devices-panel'), 5000, 'devices panel for reset');
+  const beforeReset = await pageA.evaluate(() => ({
+    identity: document.querySelector('[aria-label="Your identity fingerprint"]')?.textContent.trim() || '',
+    token: localStorage.getItem('cipher:token')
+  }));
+  check('the account identity fingerprint is shown before reset', Boolean(beforeReset.identity));
+  const beforeResetDevices = await (
+    await fetch(`${BASE}/api/devices`, {
+      headers: { Authorization: `Bearer ${beforeReset.token}` }
+    })
+  ).json();
+  const beforeResetDevice = beforeResetDevices.devices.find((device) => device.status === 'certified');
+  check('one certified device before reset', Boolean(beforeResetDevice));
   await pageA.evaluate(() => {
     [...document.querySelectorAll('.devices-panel button')]
       .find((button) => button.textContent.trim() === 'Reset identity')
@@ -628,6 +681,36 @@ async function run(browser) {
     afterResetRows.filter((row) => row.current).length === 1 &&
       /certified/i.test(afterResetRows.find((row) => row.current).text),
     JSON.stringify(afterResetRows)
+  );
+
+  const afterReset = await waitFor(
+    pageA,
+    async () => {
+      const identity = await pageA.evaluate(
+        () => document.querySelector('[aria-label="Your identity fingerprint"]')?.textContent.trim() || ''
+      );
+      return identity && identity !== beforeReset.identity ? identity : null;
+    },
+    10000,
+    'identity fingerprint changed by reset'
+  );
+  check('reset changes the account identity fingerprint', afterReset !== beforeReset.identity);
+  const afterResetToken = await pageA.evaluate(() => localStorage.getItem('cipher:token'));
+  check('reset replaces the session token', afterResetToken !== beforeReset.token);
+  const afterResetDevices = await (
+    await fetch(`${BASE}/api/devices`, {
+      headers: { Authorization: `Bearer ${afterResetToken}` }
+    })
+  ).json();
+  const afterResetDevice = afterResetDevices.devices.find((device) => device.status === 'certified');
+  check('reset keeps one certified device', Boolean(afterResetDevice));
+  check(
+    'reset changes this device message fingerprint',
+    afterResetDevice.messageFingerprint !== beforeResetDevice.messageFingerprint
+  );
+  check(
+    'reset changes this device signing fingerprint',
+    afterResetDevice.signFingerprint !== beforeResetDevice.signFingerprint
   );
 }
 

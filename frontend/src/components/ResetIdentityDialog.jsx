@@ -12,6 +12,7 @@ import { Button } from './ui/button.jsx';
 import { Input } from './ui/input.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { api } from '../lib/api.js';
+import { requestGoogleCredential } from '../lib/google.js';
 
 const inputClass = 'h-11 rounded-[9px] border-line-control bg-bg text-ink dark:bg-bg';
 
@@ -19,30 +20,49 @@ export default function ResetIdentityDialog({ onClose }) {
   const { user, resetIdentity } = useAuth();
   const [password, setPassword] = useState('');
   const [credential, setCredential] = useState('');
-  const [google, setGoogle] = useState(null);
+  const [googleNonce, setGoogleNonce] = useState('');
+  const [googleError, setGoogleError] = useState('');
+  const [googleBusy, setGoogleBusy] = useState(false);
   const [confirmUsername, setConfirmUsername] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const confirmRef = useRef(null);
+  const google = Boolean(user?.google);
 
-  // A Google account answers the challenge endpoint; a password account does not.
+  // Only a Google account needs a re-auth nonce, and only when this dialog is
+  // actually open. The credential requested with it is bound to this reset.
   useEffect(() => {
+    if (!google) return undefined;
     let active = true;
     api
       .reauthChallenge()
       .then((data) => {
-        if (active) setGoogle(data);
+        if (active) setGoogleNonce(data?.nonce || '');
       })
-      .catch(() => {
-        /* password account (or the challenge is unavailable) */
+      .catch((err) => {
+        if (active) setGoogleError(err.message);
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [google]);
 
   const confirmed = confirmUsername.trim() === (user?.username || '');
-  const ready = confirmed && Boolean(password || credential) && !busy;
+  const hasProof = google ? Boolean(credential) : Boolean(password);
+  const ready = confirmed && hasProof && !busy;
+
+  async function signInWithGoogle() {
+    if (googleBusy || !googleNonce) return;
+    setGoogleBusy(true);
+    setError('');
+    try {
+      setCredential(await requestGoogleCredential(googleNonce));
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setGoogleBusy(false);
+    }
+  }
 
   async function submit(event) {
     event.preventDefault();
@@ -51,8 +71,7 @@ export default function ResetIdentityDialog({ onClose }) {
     setError('');
     try {
       await resetIdentity({
-        ...(password ? { password } : {}),
-        ...(credential ? { googleCredential: credential } : {})
+        ...(google ? { googleCredential: credential } : { password })
       });
       onClose();
     } catch (err) {
@@ -107,21 +126,37 @@ export default function ResetIdentityDialog({ onClose }) {
             </p>
 
             {google ? (
-              <label className="field grid gap-1.5">
-                <span className="text-[12px] font-semibold text-ink-muted">
-                  Google credential
-                </span>
-                <Input
-                  name="googleCredential"
-                  value={credential}
-                  onChange={(event) => setCredential(event.target.value)}
-                  autoComplete="off"
-                  className={inputClass}
-                />
-                <span className="text-[11.5px] leading-relaxed text-ink-faint">
-                  Sign in with Google again and use the fresh credential it returns.
-                </span>
-              </label>
+              <div className="space-y-2">
+                {credential ? (
+                  <p
+                    className="rounded-[9px] border border-accent-line px-3 py-2 text-[12.5px] text-accent-text"
+                    role="status"
+                  >
+                    Google re-authentication is ready. Confirm below to reset.
+                  </p>
+                ) : (
+                  <>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="google-reauth h-9 rounded-[9px] px-3 text-[12.5px] font-semibold"
+                      onClick={signInWithGoogle}
+                      disabled={googleBusy || !googleNonce}
+                    >
+                      {googleBusy ? 'Opening Google…' : 'Continue with Google'}
+                    </Button>
+                    {googleError ? (
+                      <p className="text-[12.5px] text-danger" role="alert">
+                        {googleError}
+                      </p>
+                    ) : null}
+                    <p className="text-[11.5px] leading-relaxed text-ink-faint">
+                      Sign in with Google again. This requests a credential bound to this reset
+                      request, so it cannot be replayed.
+                    </p>
+                  </>
+                )}
+              </div>
             ) : (
               <label className="field grid gap-1.5">
                 <span className="text-[12px] font-semibold text-ink-muted">Password</span>

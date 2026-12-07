@@ -1,5 +1,5 @@
-import { sha256Hex } from './canonical.js';
-import { deviceListCanonical, deviceListDelta, verifyDeviceList } from './deviceCrypto.js';
+import { canon, sha256Hex } from './canonical.js';
+import { deviceListCanonical, deviceListDelta, verifyCanonical, verifyDeviceList } from './deviceCrypto.js';
 import { fingerprint } from './crypto.js';
 
 // The pin comparison hash. It covers exactly the MSK-signed statement, so the
@@ -205,4 +205,43 @@ export function markPeerIdentitySeen(userId, peerId, storage) {
   } catch {
     /* storage unavailable; the caller still has the in-memory pin */
   }
+}
+
+// The canonical an outgoing verification signature covers. `deviceEpoch` is
+// the signer device's certified epoch — the server stamps the same value on the
+// stored row, so it is fixed at certification and never the current list epoch.
+export function verificationCanonical({
+  userId,
+  peerId,
+  peerMasterSpki,
+  signerDeviceId,
+  deviceEpoch
+}) {
+  return canon(
+    'cipher-user-verify-v1',
+    String(userId),
+    String(peerId),
+    peerMasterSpki,
+    signerDeviceId,
+    String(deviceEpoch)
+  );
+}
+
+// A synced row is this user's own outgoing USK signature over the pinned peer
+// MSK. It only counts when its signer is still certified in our signed list and
+// the signature verifies with our own user-signing key.
+export async function verifyVerificationRow(row, pin, { userId, uskSpki, certifiedSigners } = {}) {
+  if (!row || !pin?.identity?.masterSpki || !uskSpki) return false;
+  if (!certifiedSigners?.has(row.signerDeviceId)) return false;
+  if (pin.masterFingerprint !== row.peerMasterFingerprint) return false;
+  if (!Number.isInteger(row.deviceEpoch)) return false;
+
+  const signed = verificationCanonical({
+    userId,
+    peerId: row.peerId,
+    peerMasterSpki: pin.identity.masterSpki,
+    signerDeviceId: row.signerDeviceId,
+    deviceEpoch: row.deviceEpoch
+  });
+  return verifyCanonical(uskSpki, signed, row.signature);
 }

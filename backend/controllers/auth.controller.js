@@ -39,6 +39,7 @@ function publicUser(user) {
     username: user.username,
     email: user.email || null,
     avatar: user.avatar || '',
+    google: Boolean(user.googleId),
     hasKey: Boolean(user.identity || user.activeKey),
     settings: userSettings(user),
     createdAt: user.createdAt

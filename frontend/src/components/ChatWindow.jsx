@@ -6,6 +6,7 @@ import NicknameDialog from './NicknameDialog.jsx';
 import { Button } from './ui/button.jsx';
 import { Textarea } from './ui/textarea.jsx';
 import { useAliases } from '../context/AliasContext.jsx';
+import { useAuth } from '../context/AuthContext.jsx';
 import { useChat } from '../context/ChatContext.jsx';
 import SafetyNumberDialog from './SafetyNumberDialog.jsx';
 import { api } from '../lib/api.js';
@@ -25,6 +26,7 @@ const STATE_LABEL = {
 const LOCKED_LABEL = {
   'different-device': 'encrypted for a different device',
   'missing-copy': 'encrypted for a different device',
+  'omitted-device': 'this device was omitted',
   'no-key': 'encrypted for a different device',
   malformed: 'this message could not be read'
 };
@@ -61,6 +63,7 @@ function groupRuns(messages) {
 
 function MessageRow({ message, group, follows, index }) {
   const { readMessage } = useChat();
+  const { authEpoch, deviceState } = useAuth();
   const [dossierOpen, setDossierOpen] = useState(false);
   const [body, setBody] = useState(null);
   const [revealed, setRevealed] = useState(false);
@@ -75,7 +78,7 @@ function MessageRow({ message, group, follows, index }) {
     return () => {
       active = false;
     };
-  }, [message, readMessage]);
+  }, [message, readMessage, authEpoch, deviceState?.status, deviceState?.deviceList?.epoch]);
 
   const quarantined = body?.state === 'quarantine';
   const text = body?.text ?? null;

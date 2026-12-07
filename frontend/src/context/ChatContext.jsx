@@ -2,9 +2,8 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { io } from 'socket.io-client';
 import { api, getToken } from '../lib/api.js';
 import { API_BASE } from '../lib/config.js';
-import { canon } from '../lib/canonical.js';
 import { buildAad, fingerprint, openMessage, sealMessage } from '../lib/crypto.js';
-import { buildRoleCert, verifyCanonical, verifyDeviceList } from '../lib/deviceCrypto.js';
+import { buildRoleCert, signCanonical, verifyDeviceList } from '../lib/deviceCrypto.js';
 import {
   openMessageV2,
   sealLegacySigned,
@@ -20,8 +19,10 @@ import {
   markPeerIdentitySeen,
   missingPeerDeviceIds,
   peerIdentitySeen,
+  verificationCanonical,
   verifiedPeerDevices,
-  verifyPeerProfile
+  verifyPeerProfile,
+  verifyVerificationRow
 } from '../lib/peerTrust.js';
 import { useAuth } from './AuthContext.jsx';
 
@@ -112,38 +113,12 @@ function noticeFor(decision) {
 // The self-contained chain a sender attaches to every authenticated envelope.
 // The device certificate must be the exact one the server stored, so it is
 // persisted by AuthContext rather than rebuilt on each send.
-// Apply one synced USK verification row to a pinned peer. The signer must still
-// be certified in our own list and the peer USK must chain to the pinned MSK.
-async function applyVerificationRow(row, pin, userId, certifiedSigners) {
-  if (!row || !pin?.identity || !certifiedSigners?.has(row.signerDeviceId)) return false;
-  if (pin.masterFingerprint !== row.peerMasterFingerprint) return false;
-
-  const identity = pin.identity;
-  if (!identity.masterSpki || !identity.userSigningSpki || !identity.userSigningCert) return false;
-
-  const roleOk = await verifyCanonical(
-    identity.masterSpki,
-    canon('cipher-role-v1', String(row.peerId), 'user-signing', identity.userSigningSpki),
-    identity.userSigningCert
-  );
-  if (!roleOk) return false;
-
-  const signed = canon(
-    'cipher-user-verify-v1',
-    String(userId),
-    String(row.peerId),
-    identity.masterSpki,
-    row.signerDeviceId,
-    String(row.deviceEpoch)
-  );
-  if (!(await verifyCanonical(identity.userSigningSpki, signed, row.signature))) return false;
-
+function markVerifiedSlot(userId, peerId, pin) {
   try {
-    localStorage.setItem(verifiedKey(userId, row.peerId), pin.masterFingerprint);
+    localStorage.setItem(verifiedKey(userId, peerId), pin.masterFingerprint);
   } catch {
-    return false;
+    /* storage unavailable; the in-memory state still shows verified */
   }
-  return true;
 }
 
 // verifyV2Message expects the statement, not the { statement, signature,
@@ -549,16 +524,23 @@ export function ChatProvider({ children }) {
 
         let verified = trust.verified;
         if (!verified && trust.pin && !trust.blocked) {
-          const devices = deviceStateRef.current?.deviceList?.statement?.devices ?? [];
+          const state = deviceStateRef.current;
+          const devices = state?.deviceList?.statement?.devices ?? [];
           const signers = new Set(
             devices.filter((d) => d.status === 'certified').map((d) => d.deviceId)
           );
-          verified = await applyVerificationRow(
-            verificationRowsRef.current.get(peerId),
-            trust.pin,
-            userRef.current?.id,
-            signers
-          );
+          const row = verificationRowsRef.current.get(peerId);
+          if (
+            row &&
+            (await verifyVerificationRow(row, trust.pin, {
+              userId: userRef.current?.id,
+              uskSpki: state?.identityKeys?.userSigning?.publicKey,
+              certifiedSigners: signers
+            }))
+          ) {
+            markVerifiedSlot(userRef.current?.id, peerId, trust.pin);
+            verified = true;
+          }
         }
 
         setPeer({
@@ -667,7 +649,7 @@ export function ChatProvider({ children }) {
     }
   }, []);
 
-  const markVerified = useCallback(() => {
+  const markVerified = useCallback(async () => {
     const pin = peerPinRef.current;
     if (user && peer && pin?.masterFingerprint) {
       try {
@@ -678,6 +660,45 @@ export function ChatProvider({ children }) {
       setPeerVerified(true);
       setKeyWarning(null);
       setLegacyVerified(false);
+
+      // Sync the verification across our own devices: a USK signature over the
+      // pinned peer MSK, signed by this certified device. Local verification
+      // stands even if the upload fails.
+      const state = deviceStateRef.current;
+      const usk = state?.identityKeys?.userSigning;
+      const own = state?.deviceList?.statement?.devices?.find(
+        (entry) => entry.deviceId === state.deviceId
+      );
+      if (
+        usk?.privateKey &&
+        state?.signKeys?.privateKey &&
+        pin.identity?.masterSpki &&
+        own &&
+        Number.isInteger(own.certifiedEpoch)
+      ) {
+        try {
+          const signature = await signCanonical(
+            usk.privateKey,
+            verificationCanonical({
+              userId: user.id,
+              peerId: peer.id,
+              peerMasterSpki: pin.identity.masterSpki,
+              signerDeviceId: state.deviceId,
+              deviceEpoch: own.certifiedEpoch
+            })
+          );
+          const result = await api.putVerification(
+            peer.id,
+            { peerMasterFingerprint: pin.masterFingerprint, signature },
+            { deviceId: state.deviceId, signPrivateKey: state.signKeys.privateKey }
+          );
+          if (result?.verification) {
+            verificationRowsRef.current.set(String(peer.id), result.verification);
+          }
+        } catch {
+          /* the local mark still stands; a later verification can retry */
+        }
+      }
       return;
     }
     if (!user || !peer?.fingerprint) return;
@@ -926,6 +947,27 @@ export function ChatProvider({ children }) {
           myDeviceId: state.deviceId,
           privateKey: state.messageKeys.privateKey
         });
+        if (opened.locked === 'missing-copy') {
+          // Distinguish an omitted certified device from a copy sealed before
+          // this device was approved. The epoch is the recipient list the
+          // sender sealed against; certifiedEpoch is when this device joined.
+          const ownEntry = state.deviceList?.statement?.devices?.find(
+            (entry) => entry.deviceId === state.deviceId
+          );
+          const certifiedEpoch = ownEntry?.certifiedEpoch ?? state.certifiedEpoch ?? null;
+          const recipientEpoch = Number.isInteger(message.recipientEpoch)
+            ? message.recipientEpoch
+            : null;
+          const omitted =
+            Number.isInteger(certifiedEpoch) &&
+            recipientEpoch !== null &&
+            recipientEpoch <= certifiedEpoch;
+          return {
+            locked: omitted ? 'omitted-device' : opened.locked,
+            recipientEpoch,
+            certifiedEpoch
+          };
+        }
         if (opened.locked) return { locked: opened.locked };
 
         const pin = peerPinRef.current;
@@ -1030,11 +1072,11 @@ export function ChatProvider({ children }) {
       /* blocked list is surfaced on send */
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.id, deviceState?.deviceId]);
+  }, [user?.id, deviceState?.deviceId, authEpoch]);
 
-  // Apply synced verification signatures on load. A row counts only when its
-  // signer is still certified in our own signed list and its USK signature
-  // verifies against the pinned peer identity.
+  // Apply synced verification signatures on load. A row is our own outgoing USK
+  // signature; it counts only when its signer is still certified in our signed
+  // list and it verifies with our own user-signing key against the pinned peer.
   useEffect(() => {
     if (!user?.id || !deviceState?.deviceList?.epoch) return;
     let cancelled = false;
@@ -1042,8 +1084,9 @@ export function ChatProvider({ children }) {
     async function applyVerifications() {
       const state = deviceStateRef.current;
       const masterSpki = state?.identityKeys?.master?.publicKey;
+      const uskSpki = state?.identityKeys?.userSigning?.publicKey;
       const list = state?.deviceList;
-      if (!masterSpki || !list?.statement) return;
+      if (!masterSpki || !uskSpki || !list?.statement) return;
       if (!(await verifyDeviceList(list.statement, list.signature, masterSpki))) return;
 
       const certifiedSigners = new Set(
@@ -1059,10 +1102,18 @@ export function ChatProvider({ children }) {
         const pin = readJson(pinKey(user.id, row.peerId));
         if (!pin || pin.masterFingerprint !== row.peerMasterFingerprint) continue;
 
-        if (await applyVerificationRow(row, pin, user.id, certifiedSigners)) {
+        if (
+          await verifyVerificationRow(row, pin, {
+            userId: user.id,
+            uskSpki,
+            certifiedSigners
+          })
+        ) {
+          markVerifiedSlot(user.id, row.peerId, pin);
           if (!cancelled && selectedRef.current === row.peerId) {
             setPeerVerified(true);
             setKeyWarning(null);
+            setLegacyVerified(false);
           }
         }
       }

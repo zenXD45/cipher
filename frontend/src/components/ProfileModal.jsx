@@ -14,6 +14,7 @@ import DevicesPanel from './DevicesPanel.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useChat } from '../context/ChatContext.jsx';
 import { api, setToken } from '../lib/api.js';
+import { requestGoogleCredential } from '../lib/google.js';
 import {
   PUSH_BLOCKED,
   PUSH_DISABLED,
@@ -236,7 +237,14 @@ export default function ProfileModal({ onClose }) {
     setError('');
     setNotice('');
     try {
-      await api.deleteAccount({ password: deletePassword, confirmUsername: user?.username });
+      const body = { confirmUsername: user?.username };
+      if (user?.google) {
+        const { nonce } = await api.reauthChallenge();
+        body.googleCredential = await requestGoogleCredential(nonce);
+      } else {
+        body.password = deletePassword;
+      }
+      await api.deleteAccount(body);
       logout();
       window.location.reload();
     } catch (err) {
@@ -499,17 +507,24 @@ export default function ProfileModal({ onClose }) {
 
             <Group title="Danger zone">
               <div className="rounded-[14px] border border-danger-soft bg-transparent p-4">
-                <label className="field grid gap-1.5">
-                  <FieldLabel>Confirm with your password</FieldLabel>
-                  <Input
-                    name="deletePassword"
-                    type="password"
-                    autoComplete="current-password"
-                    value={deletePassword}
-                    onChange={(e) => setDeletePassword(e.target.value)}
-                    className={inputClass}
-                  />
-                </label>
+                {user?.google ? (
+                  <p className="text-[12.5px] leading-relaxed text-ink-faint">
+                    This account signs in with Google. Deleting it asks you to sign in with
+                    Google again first.
+                  </p>
+                ) : (
+                  <label className="field grid gap-1.5">
+                    <FieldLabel>Confirm with your password</FieldLabel>
+                    <Input
+                      name="deletePassword"
+                      type="password"
+                      autoComplete="current-password"
+                      value={deletePassword}
+                      onChange={(e) => setDeletePassword(e.target.value)}
+                      className={inputClass}
+                    />
+                  </label>
+                )}
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                   <Button
                     type="button"
