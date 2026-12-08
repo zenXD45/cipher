@@ -1,0 +1,11 @@
+// Cloudflare Worker that serves the built SPA (frontend/dist).
+// Build first: `npm run build` -- VITE_* values are baked in at build time.
+// Deploy: `npm run deploy` (or a Git-connected Worker with the same commands).
+{
+  "name": "cipher",
+  "compatibility_date": "2025-03-11",
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application"
+  }
+}

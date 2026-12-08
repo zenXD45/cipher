@@ -48,7 +48,7 @@ contacts verify once.
 
 ## Deploying
 
-Split hosting: API on **Render**, SPA on **Cloudflare Pages** (or Vercel),
+Split hosting: API on **Render**, SPA on a **Cloudflare Worker** (or Vercel),
 database on **MongoDB Atlas (M0)**.
 
 1. **Atlas** — create an M0 cluster, a database user, and Network Access.
@@ -62,9 +62,14 @@ database on **MongoDB Atlas (M0)**.
    check: `/health`. Optional Google re-authentication (for identity reset and
    account deletion) also needs `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`
    (set both or neither).
-3. **Cloudflare Pages** — Workers & Pages → Create → Pages → Connect to
-   Git. Select this repo, set **Root directory: `frontend`**, build
-   command `npm run build`, output directory `dist`, and add:
+3. **Cloudflare Worker (static assets)** — the SPA is deployed as a Worker
+   serving `frontend/dist`, configured by `frontend/wrangler.jsonc` (assets
+   directory `./dist`, `not_found_handling: single-page-application`).
+   Either connect the repo as a Worker with **Root directory `frontend`**,
+   build command `npm run build`, deploy command `npx wrangler deploy`, or
+   deploy from a checkout with `cd frontend && npm run deploy` (pinned
+   `wrangler@4.171.1`; run `npx wrangler login` or set
+   `CLOUDFLARE_API_TOKEN` first). Build-time env:
    - `VITE_API_URL=https://<api>.onrender.com` (no trailing slash; baked
      in at build time)
    - `VITE_GOOGLE_CLIENT_ID` — optional; same client ID as the API's
@@ -81,13 +86,13 @@ database on **MongoDB Atlas (M0)**.
    for `/invite/*`; do **not** add a `_redirects` rule to `/index.html`,
    because Cloudflare detects it as an infinite loop against
    `not_found_handling: single-page-application`.
-4. **Wire CORS** — set `FRONTEND_URL` on Render to the exact Pages origin
-   (`https://<project>.pages.dev` or your custom domain, no trailing
-   slash) and Restart. It is the allowlist for HTTP and WebSocket origins;
-   only that one origin is accepted.
-5. **Test** — open the Pages URL, sign up two accounts in separate
+4. **Wire CORS** — set `FRONTEND_URL` on Render to the exact Worker origin
+   (`https://<worker>.<account>.workers.dev` or your custom domain, no
+   trailing slash) and Restart. It is the allowlist for HTTP and WebSocket
+   origins; only that one origin is accepted.
+5. **Test** — open the Worker URL, sign up two accounts in separate
    browsers, create an invite, accept it, send a message. Then open
-   `/invite/<token>` directly to verify the rewrite.
+   `/invite/<token>` directly to verify the SPA fallback.
 
 **Vercel alternative:** import the repo with Root Directory `frontend`;
 `frontend/vercel.json` already supplies the build and headers. Set
@@ -103,8 +108,8 @@ Notes:
   window.
 - Render free instances sleep after ~15 min idle; the first request wakes
   them (30–50 s). Socket.IO reconnects on its own.
-- Cloudflare Pages preview and Vercel preview URLs are not allowlisted —
-  only the production origin can call the API.
+- Workers preview URLs and Vercel preview URLs are not allowlisted — only the
+  production origin can call the API.
 - If you use a custom API domain, update the `connect-src` in
   `frontend/public/_headers` (it currently allows `*.onrender.com`).
 - Single-origin alternative: `cd frontend && npm run build`, deploy only
@@ -126,7 +131,7 @@ and the app keeps the Notifications toggle off.
 
 Notifications are intentionally generic (“Cipher — New sealed message”).
 The service worker is served from `frontend/public/sw.js`; redeploy the
-frontend (Cloudflare Pages/Vercel) after changing it. Notification permission
+frontend (Cloudflare Worker/Vercel) after changing it. Notification permission
 is requested only when the user turns the toggle on in Settings.
 
 ### Google re-auth (optional)
