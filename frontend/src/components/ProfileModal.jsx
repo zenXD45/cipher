@@ -22,6 +22,7 @@ import {
   currentPushSubscription,
   disablePush,
   enablePush,
+  pushFailureGuidance,
   pushSupported
 } from '../lib/push.js';
 
@@ -181,8 +182,8 @@ export default function ProfileModal({ onClose }) {
       const result = pushOn ? await disablePush() : await enablePush(deviceState);
       setPushOn(pushOn ? false : Boolean(result.ok));
       setPushHint(result.guidance);
-    } catch {
-      setPushHint('Could not update notifications on this device.');
+    } catch (pushError) {
+      setPushHint(pushFailureGuidance(pushError));
     } finally {
       setPushBusy(false);
     }

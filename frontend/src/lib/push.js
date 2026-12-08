@@ -4,6 +4,22 @@ export const PUSH_UNSUPPORTED = 'This browser does not support notifications.';
 export const PUSH_DISABLED = 'Notifications are not configured on this server yet.';
 export const PUSH_BLOCKED = 'Notifications are blocked in your browser settings.';
 
+// Browsers report push failures by name; show the real one instead of a
+// generic line, so a blocked FCM relay or an old subscription is diagnosable.
+export function pushFailureGuidance(error) {
+  const name = error?.name ?? '';
+  const message = String(error?.message ?? '').trim();
+  if (name === 'AbortError') {
+    return 'The browser could not reach a push service. On Helium, allow push under Settings, Privacy, Services, then try again.';
+  }
+  if (name === 'NotAllowedError') return PUSH_BLOCKED;
+  if (name === 'InvalidStateError') {
+    return 'This browser has a stale notification subscription. Reload the page and try again.';
+  }
+  if (message) return `Notifications could not be enabled: ${message}`;
+  return 'Could not update notifications on this device.';
+}
+
 export function pushSupported() {
   return (
     typeof window !== 'undefined' &&
@@ -58,22 +74,26 @@ export async function enablePush(device) {
   if (!registration) return { ok: false, guidance: PUSH_UNSUPPORTED };
 
   await navigator.serviceWorker.ready;
-  let subscription = await registration.pushManager.getSubscription();
-  if (!subscription) {
-    subscription = await registration.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(state.publicKey)
-    });
-  }
+  try {
+    let subscription = await registration.pushManager.getSubscription();
+    if (!subscription) {
+      subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(state.publicKey)
+      });
+    }
 
-  const keys = subscription.toJSON()?.keys || {};
-  await api.subscribePush(
-    {
-      endpoint: subscription.endpoint,
-      keys: { p256dh: keys.p256dh, auth: keys.auth }
-    },
-    device
-  );
+    const keys = subscription.toJSON()?.keys || {};
+    await api.subscribePush(
+      {
+        endpoint: subscription.endpoint,
+        keys: { p256dh: keys.p256dh, auth: keys.auth }
+      },
+      device
+    );
+  } catch (error) {
+    return { ok: false, guidance: pushFailureGuidance(error) };
+  }
   return { ok: true, guidance: 'Notifications are on for this device.' };
 }
 
