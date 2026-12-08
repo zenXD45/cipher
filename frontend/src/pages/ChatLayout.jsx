@@ -3,11 +3,9 @@ import Sidebar from '../components/Sidebar.jsx';
 import ChatWindow from '../components/ChatWindow.jsx';
 import ProfileModal from '../components/ProfileModal.jsx';
 import { useChat } from '../context/ChatContext.jsx';
-import { useTheme } from '../lib/theme.js';
 
 export default function ChatLayout() {
   const { selectedPeerId } = useChat();
-  const { isDark, toggle } = useTheme();
   const [profileOpen, setProfileOpen] = useState(false);
 
   return (
@@ -16,11 +14,7 @@ export default function ChatLayout() {
         selectedPeerId ? 'has-thread' : ''
       }`}
     >
-      <Sidebar
-        onOpenSettings={() => setProfileOpen(true)}
-        isDark={isDark}
-        onToggleTheme={toggle}
-      />
+      <Sidebar onOpenSettings={() => setProfileOpen(true)} />
       <div
         className={`thread-panel min-h-0 min-w-0 flex-1 border-line bg-surface shadow-card min-[861px]:rounded-[14px] min-[861px]:border ${
           selectedPeerId ? '' : 'max-[861px]:hidden'

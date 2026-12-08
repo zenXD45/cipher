@@ -13,6 +13,7 @@ import { Input } from './ui/input.jsx';
 import DevicesPanel from './DevicesPanel.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useChat } from '../context/ChatContext.jsx';
+import { useTheme } from '../lib/theme.js';
 import { api, setToken } from '../lib/api.js';
 import { requestGoogleCredential } from '../lib/google.js';
 import {
@@ -26,9 +27,20 @@ import {
   pushSupported
 } from '../lib/push.js';
 
-function Group({ title, children }) {
+const SECTIONS = [
+  { id: 'account', label: 'Account' },
+  { id: 'appearance', label: 'Appearance' },
+  { id: 'privacy', label: 'Privacy' },
+  { id: 'notifications', label: 'Notifications' },
+  { id: 'devices', label: 'Devices' },
+  { id: 'security', label: 'Security' },
+  { id: 'blocked', label: 'Blocked people' },
+  { id: 'delete', label: 'Delete account' }
+];
+
+function Group({ id, title, children }) {
   return (
-    <section className="space-y-3.5">
+    <section id={`settings-${id}`} data-section={id} className="space-y-3.5">
       <h3 className="border-b border-line-soft pb-2 font-sans text-[11px] font-[650] uppercase tracking-[0.09em] text-ink-muted">
         {title}
       </h3>
@@ -36,6 +48,13 @@ function Group({ title, children }) {
     </section>
   );
 }
+
+const railItem = (active) =>
+  `w-full shrink-0 rounded-[8px] px-2.5 py-2 text-left text-[13px] transition-colors max-[859px]:w-auto max-[859px]:whitespace-nowrap ${
+    active
+      ? 'bg-accent-soft font-semibold text-accent-text'
+      : 'text-ink-muted hover:bg-surface-2 hover:text-ink'
+  }`;
 
 function FieldLabel({ children }) {
   return <span className="text-[12px] font-semibold text-ink-muted">{children}</span>;
@@ -74,6 +93,56 @@ export default function ProfileModal({ onClose }) {
   const [pushHint, setPushHint] = useState(
     'Get a generic alert when a new sealed message arrives.'
   );
+
+  const { theme, toggle: toggleTheme } = useTheme();
+  const [section, setSection] = useState('account');
+  const scrollRef = useRef(null);
+
+  // One offset for both directions: the height of the sticky strip on a phone,
+  // a small inset on desktop. Otherwise the label and the content disagree.
+  const railOffset = useCallback(() => {
+    const root = scrollRef.current;
+    const nav = [...(root?.querySelectorAll('nav') ?? [])].find((el) => el.offsetParent !== null);
+    return (nav ? nav.getBoundingClientRect().height : 0) + 24;
+  }, []);
+
+  const trackSection = useCallback(() => {
+    const root = scrollRef.current;
+    if (!root) return;
+    const line = root.getBoundingClientRect().top + railOffset();
+    let current = 'account';
+    root.querySelectorAll('[data-section]').forEach((node) => {
+      if (node.getBoundingClientRect().top <= line) current = node.dataset.section;
+    });
+    setSection(current);
+  }, [railOffset]);
+
+  function goToSection(id) {
+    const root = scrollRef.current;
+    const node = root?.querySelector(`#settings-${id}`);
+    if (!root || !node) return;
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const top =
+      node.getBoundingClientRect().top -
+      root.getBoundingClientRect().top +
+      root.scrollTop -
+      railOffset();
+    root.scrollTo({ top, behavior: reduce ? 'auto' : 'smooth' });
+  }
+
+  // Keep the active chip in the strip while the page scrolls on a phone.
+  // Horizontal only: scrollIntoView also moved the page and fought the section scroll.
+  useEffect(() => {
+    const root = scrollRef.current;
+    const nav = [...(root?.querySelectorAll('nav') ?? [])].find((el) => el.offsetParent !== null);
+    const chip = nav?.querySelector('button[aria-current="true"]');
+    if (!nav || !chip) return;
+    const navRect = nav.getBoundingClientRect();
+    const chipRect = chip.getBoundingClientRect();
+    if (chipRect.left < navRect.left + 8 || chipRect.right > navRect.right - 8) {
+      nav.scrollLeft += chipRect.left - navRect.left - 12;
+    }
+  }, [section]);
 
   useEffect(() => {
     setUsername(user?.username || '');
@@ -271,9 +340,9 @@ export default function ProfileModal({ onClose }) {
             event.preventDefault();
             firstFieldRef.current?.focus();
           }}
-          className="fixed top-1/2 left-1/2 z-50 flex w-[520px] max-w-[calc(100vw-32px)] max-h-[min(820px,calc(100dvh-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[10px] border border-line bg-surface-raised p-0 shadow-modal outline-none duration-100 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95"
+          className="fixed inset-0 z-50 m-auto flex h-[100dvh] w-full flex-col overflow-hidden border-0 bg-surface-raised p-0 shadow-modal outline-none duration-100 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 min-[860px]:h-[min(820px,calc(100dvh-32px))] min-[860px]:w-[760px] min-[860px]:rounded-[10px] min-[860px]:border min-[860px]:border-line"
         >
-          <header className="flex shrink-0 items-center justify-between border-b border-line-soft px-6 py-4">
+          <header className="flex shrink-0 items-center justify-between border-b border-line-soft px-6 py-4 max-[859px]:pt-[calc(1rem+env(safe-area-inset-top))] max-[859px]:px-5">
             <DialogTitle
               id="profile-title"
               className="font-serif text-[22px] font-semibold leading-[1.25] tracking-[-0.01em] text-ink"
@@ -293,25 +362,71 @@ export default function ProfileModal({ onClose }) {
             </DialogClose>
           </header>
 
-          <div className="min-h-0 flex-1 space-y-7 overflow-y-auto px-6 py-5">
-            <p
-              id="profile-error"
-              className="auth-error text-[12.5px] text-danger empty:hidden"
-              role="alert"
-              aria-live="polite"
+          <div className="flex min-h-0 flex-1">
+            <nav
+              aria-label="Settings sections"
+              className="hidden w-[186px] shrink-0 flex-col gap-0.5 border-r border-line-soft px-3 py-4 min-[860px]:flex"
             >
-              {error}
-            </p>
-            {notice ? (
-              <p
-                className="modal-notice rounded-[9px] border border-accent-line bg-transparent px-3 py-2 text-[12.5px] text-accent-text"
-                role="status"
-              >
-                {notice}
-              </p>
-            ) : null}
+              {SECTIONS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-current={section === item.id || undefined}
+                  onClick={() => goToSection(item.id)}
+                  className={railItem(section === item.id)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </nav>
 
-            <Group title="Profile">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {error || notice ? (
+                <div className="shrink-0 space-y-2 border-b border-line-soft px-6 py-3 max-[859px]:px-5">
+                  <p
+                    id="profile-error"
+                    className="auth-error text-[12.5px] text-danger empty:hidden"
+                    role="alert"
+                    aria-live="polite"
+                  >
+                    {error}
+                  </p>
+                  {notice ? (
+                    <p
+                      className="modal-notice rounded-[9px] border border-accent-line bg-transparent px-3 py-2 text-[12.5px] text-accent-text"
+                      role="status"
+                    >
+                      {notice}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+
+              <div
+                ref={scrollRef}
+                onScroll={trackSection}
+                className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain"
+              >
+                <nav
+                  aria-label="Settings sections"
+                  className="sticky top-0 z-10 flex min-w-0 gap-1 overflow-x-auto overscroll-contain border-b border-line-soft bg-surface-raised px-3 py-2 [mask-image:linear-gradient(to_right,#000_88%,transparent)] min-[860px]:hidden"
+                >
+                  {SECTIONS.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-current={section === item.id || undefined}
+                      onClick={() => goToSection(item.id)}
+                      className={railItem(section === item.id)}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </nav>
+
+                <div className="space-y-7 px-6 py-5">
+
+            <Group id="account" title="Account">
               <form id="profile-form" onSubmit={save} className="space-y-3">
                 <label className="field grid gap-1.5">
                   <FieldLabel>Username</FieldLabel>
@@ -340,7 +455,38 @@ export default function ProfileModal({ onClose }) {
               </form>
             </Group>
 
-            <Group title="Privacy">
+            <Group id="appearance" title="Appearance">
+              <div className="space-y-2.5">
+                <p className="text-[12.5px] leading-relaxed text-ink-faint">
+                  Theme, stored in this browser only. It does not sync to your other devices.
+                </p>
+                <div role="radiogroup" aria-label="Theme" className="flex gap-2">
+                  {[
+                    { id: 'light', label: 'Light' },
+                    { id: 'dark', label: 'Dark' }
+                  ].map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={theme === option.id}
+                      onClick={() => {
+                        if (theme !== option.id) toggleTheme();
+                      }}
+                      className={`h-9 rounded-[9px] border px-4 text-[13px] transition-colors ${
+                        theme === option.id
+                          ? 'border-brand bg-accent-soft font-semibold text-accent-text'
+                          : 'border-line text-ink-muted hover:bg-surface-2 hover:text-ink'
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </Group>
+
+            <Group id="privacy" title="Privacy">
               <div className="space-y-3">
                 <label className="settings-row flex cursor-pointer items-start gap-3">
                   <input
@@ -381,11 +527,11 @@ export default function ProfileModal({ onClose }) {
               </div>
             </Group>
 
-            <Group title="Devices">
+            <Group id="devices" title="Devices">
               <DevicesPanel />
             </Group>
 
-            <Group title="Notifications">
+            <Group id="notifications" title="Notifications">
               <div className="rounded-[9px] border border-line bg-bg p-3">
                 <div className="flex items-center justify-between gap-3">
                   <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-ink-muted">
@@ -420,7 +566,7 @@ export default function ProfileModal({ onClose }) {
               </div>
             </Group>
 
-            <Group title="Password">
+            <Group id="security" title="Security">
               <form id="password-form" onSubmit={changePassword}>
                 <div className="grid grid-cols-1 gap-3 min-[480px]:grid-cols-2">
                   <label className="field grid gap-1.5">
@@ -460,9 +606,23 @@ export default function ProfileModal({ onClose }) {
                   </Button>
                 </div>
               </form>
+              <div className="mt-4 flex items-center justify-between gap-3 border-t border-line-soft pt-3">
+                <p className="text-[12.5px] leading-relaxed text-ink-faint">
+                  Signing out ends this session on this device. Your other devices stay signed in.
+                </p>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  aria-label="Log out"
+                  onClick={logout}
+                  className="h-8 shrink-0 px-2 text-ink-muted hover:bg-transparent hover:text-ink"
+                >
+                  Sign out
+                </Button>
+              </div>
             </Group>
 
-            <Group title="Blocked people">
+            <Group id="blocked" title="Blocked people">
               <div className="blocked-people">
                 {blockedLoading ? (
                   <p role="status" className="text-[12.5px] text-ink-faint">
@@ -506,7 +666,7 @@ export default function ProfileModal({ onClose }) {
               </div>
             </Group>
 
-            <Group title="Danger zone">
+            <Group id="delete" title="Delete account">
               <div className="rounded-[14px] border border-danger-soft bg-transparent p-4">
                 {user?.google ? (
                   <p className="text-[12.5px] leading-relaxed text-ink-faint">
@@ -526,7 +686,7 @@ export default function ProfileModal({ onClose }) {
                     />
                   </label>
                 )}
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="mt-3 flex justify-end">
                   <Button
                     type="button"
                     variant="ghost"
@@ -536,20 +696,15 @@ export default function ProfileModal({ onClose }) {
                   >
                     {deleteBusy ? 'Deleting…' : 'Delete account'}
                   </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    onClick={logout}
-                    className="h-8 px-2 text-ink-muted hover:bg-transparent hover:text-ink"
-                  >
-                    Log out
-                  </Button>
                 </div>
               </div>
             </Group>
+                </div>
+              </div>
+            </div>
           </div>
 
-          <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line-soft bg-surface-raised px-6 py-3.5">
+          <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line-soft bg-surface-raised px-6 py-3.5 max-[859px]:pb-[calc(0.875rem+env(safe-area-inset-bottom))]">
             <Button
               type="button"
               variant="ghost"
@@ -558,14 +713,16 @@ export default function ProfileModal({ onClose }) {
             >
               Close
             </Button>
-            <Button
-              type="submit"
-              form="profile-form"
-              disabled={busy}
-              className="h-9 rounded-[9px] bg-brand px-4 text-primary-foreground hover:bg-brand/90 max-[520px]:w-full"
-            >
-              {busy ? 'Saving…' : 'Save changes'}
-            </Button>
+            {section === 'account' ? (
+              <Button
+                type="submit"
+                form="profile-form"
+                disabled={busy}
+                className="h-9 rounded-[9px] bg-brand px-4 text-primary-foreground hover:bg-brand/90 max-[520px]:w-full"
+              >
+                {busy ? 'Saving…' : 'Save changes'}
+              </Button>
+            ) : null}
           </footer>
         </DialogPrimitive.Content>
       </DialogPortal>

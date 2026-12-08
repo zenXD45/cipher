@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Ban, Fingerprint, Pencil, ShieldCheck, UserMinus } from 'lucide-react';
+import { Ban, Fingerprint, MoreHorizontal, Pencil, ShieldCheck, UserMinus } from 'lucide-react';
 import Avatar from './Avatar.jsx';
 import Icon from './Icon.jsx';
 import NicknameDialog from './NicknameDialog.jsx';
@@ -249,6 +249,7 @@ export default function ChatWindow() {
   const [text, setText] = useState('');
   const [nicknameOpen, setNicknameOpen] = useState(false);
   const [verifyOpen, setVerifyOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [acting, setActing] = useState(false);
   const [actionError, setActionError] = useState(null);
   const listRef = useRef(null);
@@ -357,53 +358,136 @@ export default function ChatWindow() {
             )}
           </p>
         </div>
-        <button
-          type="button"
-          className="nickname-btn icon-btn inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink"
-          aria-label={hasAlias ? 'Edit nickname' : 'Set nickname'}
-          title={hasAlias ? 'Edit nickname' : 'Set nickname'}
-          onClick={() => setNicknameOpen(true)}
-        >
-          <Pencil size={15} strokeWidth={1.75} aria-hidden="true" />
-        </button>
-        <span className="chip chip-e2ee inline-flex shrink-0 items-center gap-1.5 rounded-full bg-accent-soft px-2.5 py-1 text-[10.5px] font-semibold tracking-[0.02em] text-accent-text">
-          <Icon name="lock" size={11} strokeWidth={2} />
-          E2EE Active
-        </span>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="chat-verify h-7 shrink-0 rounded-full px-2 text-[11px] font-semibold text-accent-text hover:bg-accent-soft hover:text-accent-text"
-          aria-label="Verify encryption key"
-          onClick={() => setVerifyOpen(true)}
-        >
-          {peerVerified ? 'Verified' : 'Verify'}
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          aria-label="Block user"
-          title="Block"
-          disabled={acting}
-          onClick={() => actOnPeer('block')}
-          className="h-8 w-8 shrink-0 text-ink-muted hover:bg-surface-2 hover:text-danger"
-        >
-          <Ban size={16} aria-hidden="true" />
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          aria-label="Remove connection"
-          title="Remove connection"
-          disabled={acting}
-          onClick={() => actOnPeer('remove')}
-          className="h-8 w-8 shrink-0 text-ink-muted hover:bg-surface-2 hover:text-danger"
-        >
-          <UserMinus size={16} aria-hidden="true" />
-        </Button>
+        <div className="ml-auto flex shrink-0 items-center gap-1 max-[861px]:hidden">
+          <button
+            type="button"
+            className="nickname-btn icon-btn inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink"
+            aria-label={hasAlias ? 'Edit nickname' : 'Set nickname'}
+            title={hasAlias ? 'Edit nickname' : 'Set nickname'}
+            onClick={() => setNicknameOpen(true)}
+          >
+            <Pencil size={15} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+          <span className="chip chip-e2ee inline-flex shrink-0 items-center gap-1.5 rounded-full bg-accent-soft px-2.5 py-1 text-[10.5px] font-semibold tracking-[0.02em] text-accent-text">
+            <Icon name="lock" size={11} strokeWidth={2} />
+            E2EE Active
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="chat-verify h-7 shrink-0 rounded-full px-2 text-[11px] font-semibold text-accent-text hover:bg-accent-soft hover:text-accent-text"
+            aria-label="Verify encryption key"
+            onClick={() => setVerifyOpen(true)}
+          >
+            {peerVerified ? 'Verified' : 'Verify'}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label="Block user"
+            title="Block"
+            disabled={acting}
+            onClick={() => actOnPeer('block')}
+            className="h-8 w-8 shrink-0 text-ink-muted hover:bg-surface-2 hover:text-danger"
+          >
+            <Ban size={16} aria-hidden="true" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label="Remove connection"
+            title="Remove connection"
+            disabled={acting}
+            onClick={() => actOnPeer('remove')}
+            className="h-8 w-8 shrink-0 text-ink-muted hover:bg-surface-2 hover:text-danger"
+          >
+            <UserMinus size={16} aria-hidden="true" />
+          </Button>
+        </div>
+
+        {/* One control instead of four on a phone: the same actions live in a sheet. */}
+        <div className="relative ml-auto shrink-0 min-[861px]:hidden">
+          <button
+            type="button"
+            className="icon-btn inline-flex h-8 w-8 items-center justify-center rounded-[8px] text-ink-muted hover:bg-surface-2 hover:text-ink"
+            aria-label="Conversation actions"
+            aria-expanded={menuOpen}
+            aria-haspopup="menu"
+            onClick={() => setMenuOpen((open) => !open)}
+          >
+            <MoreHorizontal size={18} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+          {menuOpen ? (
+            <>
+              <button
+                type="button"
+                aria-label="Close conversation actions"
+                tabIndex={-1}
+                className="fixed inset-0 z-40 cursor-default bg-transparent"
+                onClick={() => setMenuOpen(false)}
+              />
+              <div
+                role="menu"
+                aria-label="Conversation actions"
+                className="absolute top-[calc(100%+6px)] right-0 z-50 w-52 overflow-hidden rounded-[10px] border border-line bg-surface-raised py-1 shadow-modal"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-[13.5px] text-ink hover:bg-surface-2"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setNicknameOpen(true);
+                  }}
+                >
+                  <Pencil size={15} strokeWidth={1.75} aria-hidden="true" />
+                  {hasAlias ? 'Edit nickname' : 'Set nickname'}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-[13.5px] text-accent-text hover:bg-surface-2"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setVerifyOpen(true);
+                  }}
+                >
+                  <ShieldCheck size={15} strokeWidth={1.75} aria-hidden="true" />
+                  {peerVerified ? 'Verified key' : 'Verify key'}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={acting}
+                  className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-[13.5px] text-ink hover:bg-surface-2 disabled:opacity-50"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    actOnPeer('block');
+                  }}
+                >
+                  <Ban size={15} strokeWidth={1.75} aria-hidden="true" />
+                  Block
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={acting}
+                  className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-[13.5px] text-danger hover:bg-surface-2 disabled:opacity-50"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    actOnPeer('remove');
+                  }}
+                >
+                  <UserMinus size={15} strokeWidth={1.75} aria-hidden="true" />
+                  Remove connection
+                </button>
+              </div>
+            </>
+          ) : null}
+        </div>
       </header>
 
       <div className="chat-body relative flex min-h-0 flex-1 flex-col">

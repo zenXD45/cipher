@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Lock, LogOut, Moon, Search, Settings, Sun, UserPlus, X } from 'lucide-react';
+import { Lock, Search, Settings, UserPlus, X } from 'lucide-react';
 import Avatar from './Avatar.jsx';
 import InviteDialog from './InviteDialog.jsx';
 import { useAliases } from '../context/AliasContext.jsx';
@@ -22,8 +22,8 @@ function timeLabel(value) {
 const iconButton =
   'inline-flex size-[30px] shrink-0 items-center justify-center rounded-[8px] text-ink-muted transition-colors hover:bg-surface-3 hover:text-ink';
 
-export default function Sidebar({ onOpenSettings, isDark, onToggleTheme }) {
-  const { user, logout } = useAuth();
+export default function Sidebar({ onOpenSettings }) {
+  const { user } = useAuth();
   const { resolve } = useAliases();
   const { conversations, selectedPeerId, openPeer, refreshConversations } = useChat();
   const [query, setQuery] = useState('');
@@ -47,15 +47,26 @@ export default function Sidebar({ onOpenSettings, isDark, onToggleTheme }) {
       className="sidebar flex h-full min-h-0 w-full shrink-0 flex-col gap-0 overflow-hidden border-0 bg-surface p-0 max-[861px]:[.shell.has-thread_&]:hidden min-[861px]:w-[320px] min-[861px]:rounded-[14px] min-[861px]:border"
       aria-label="Conversations"
     >
-      <header className="flex items-center justify-between gap-3 px-5 pt-5 pb-4">
+      <header className="flex items-center justify-between gap-3 px-5 pt-5 pb-4 max-[861px]:pt-[calc(1rem+env(safe-area-inset-top))]">
         <h1 className="wordmark font-serif text-[24px] font-semibold leading-[1.15] tracking-[-0.015em] text-ink">Cipher</h1>
-        <span className="chip chip-e2ee inline-flex shrink-0 items-center gap-1.5 rounded-full border border-accent-line bg-accent-soft px-2.5 py-1 text-[11px] font-semibold leading-none text-accent-text">
-          <Lock size={12} strokeWidth={1.75} aria-hidden="true" />
-          E2EE Active
-        </span>
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="chip chip-e2ee inline-flex shrink-0 items-center gap-1.5 rounded-full border border-accent-line bg-accent-soft px-2.5 py-1 text-[11px] font-semibold leading-none text-accent-text max-[861px]:hidden">
+            <Lock size={12} strokeWidth={1.75} aria-hidden="true" />
+            E2EE Active
+          </span>
+          <button
+            type="button"
+            className={iconButton}
+            title="Settings"
+            aria-label="Settings"
+            onClick={onOpenSettings}
+          >
+            <Settings size={17} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        </div>
       </header>
 
-      <div className="mx-4 flex items-center gap-2.5 rounded-[14px] border border-line bg-surface-2 p-3">
+      <div className="mx-4 flex items-center gap-2.5 rounded-[14px] border border-line bg-surface-2 p-3 max-[861px]:mx-5 max-[861px]:rounded-none max-[861px]:border-0 max-[861px]:bg-transparent max-[861px]:px-0 max-[861px]:py-1">
         <Avatar name={user?.username} src={user?.avatar} size={36} />
         <div className="min-w-0 flex-1">
           <strong className="me-name block truncate text-[15px] font-bold leading-tight text-ink">
@@ -65,39 +76,6 @@ export default function Sidebar({ onOpenSettings, isDark, onToggleTheme }) {
             <Lock size={11} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
             <span className="truncate">Key on this device</span>
           </span>
-        </div>
-        <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            className={iconButton}
-            title={isDark ? 'Light theme' : 'Dark theme'}
-            aria-label={isDark ? 'Light theme' : 'Dark theme'}
-            onClick={onToggleTheme}
-          >
-            {isDark ? (
-              <Sun size={16} strokeWidth={1.75} aria-hidden="true" />
-            ) : (
-              <Moon size={16} strokeWidth={1.75} aria-hidden="true" />
-            )}
-          </button>
-          <button
-            type="button"
-            className={iconButton}
-            title="Settings"
-            aria-label="Settings"
-            onClick={onOpenSettings}
-          >
-            <Settings size={16} strokeWidth={1.75} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            className={iconButton}
-            title="Sign out"
-            aria-label="Log out"
-            onClick={logout}
-          >
-            <LogOut size={16} strokeWidth={1.75} aria-hidden="true" />
-          </button>
         </div>
       </div>
 
@@ -150,7 +128,7 @@ export default function Sidebar({ onOpenSettings, isDark, onToggleTheme }) {
         </button>
       </div>
 
-      <nav className="conv-list mt-2 flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2 pb-2">
+      <nav className="conv-list mt-2 flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain px-2 pb-2">
         <h2 className="px-2 pt-1 pb-1.5 text-[11px] font-[650] tracking-[0.09em] text-ink-muted uppercase">
           Conversations
         </h2>

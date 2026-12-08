@@ -1138,7 +1138,14 @@ step = 'audit: semantics'
   check('chat header shows E2EE chip', Boolean(await page.$('.chat-window .chip-e2ee')));
   check('message timestamps render', Boolean(await page.$('.message-time')));
   check('conversation list present', Boolean(await page.$('.conv-list')));
-  check('logout control present', Boolean(await page.$('button[aria-label="Log out"]')));
+  await page.click('button[aria-label="Settings"]');
+  await waitFor(page, () => page.$('[role="dialog"]'), 6000, 'settings for logout');
+  check(
+    'logout control present',
+    Boolean(await page.$('[role="dialog"] button[aria-label="Log out"]'))
+  );
+  await clickButton(page, 'Close');
+  await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'settings closed again');
   check('settings control present', Boolean(await page.$('button[aria-label="Settings"]')));
   check(
     'filter box labeled Filter conversations',
@@ -1206,13 +1213,21 @@ step = 'audit: semantics'
 
   step = 'audit: themes';
   const themeBefore = await page.evaluate(() => document.documentElement.dataset.theme);
-  await page.click(themeBefore === 'dark' ? 'button[aria-label="Light theme"]' : 'button[aria-label="Dark theme"]');
+  await page.click('button[aria-label="Settings"]');
+  await waitFor(page, () => page.$('[role="dialog"]'), 6000, 'settings for themes');
+  await page.evaluate(() => {
+    const radio = [...document.querySelectorAll('[role="radiogroup"][aria-label="Theme"] [role="radio"]')];
+    const target = radio.find((el) => el.getAttribute('aria-checked') === 'false');
+    target?.click();
+  });
   const themeAfter = await page.evaluate(() => document.documentElement.dataset.theme);
   check(
     'theme toggle flips data-theme',
     themeAfter !== themeBefore && (themeAfter === 'dark' || themeAfter === 'light'),
     `${themeBefore} -> ${themeAfter}`
   );
+  await clickButton(page, 'Close');
+  await waitFor(page, async () => !(await page.$('[role="dialog"]')), 4000, 'settings closed after theme');
   await page.reload({ waitUntil: 'domcontentloaded' });
   await settle(page);
   await waitFor(page, () => page.$('.sidebar .wordmark'), 8000, 'shell after theme reload');

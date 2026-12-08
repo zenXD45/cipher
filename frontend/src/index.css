@@ -605,6 +605,47 @@ body::before {
 /* Reduced motion                                                      */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Mobile platform layer                                               */
+/*                                                                     */
+/* These are the tells that give a web app away on a phone: the tap    */
+/* highlight, the 300ms delay, the rubber-band behind the app, zoom on */
+/* a small input, and text that is selectable when it is really a      */
+/* control. Hover styles are already gated by Tailwind's hover variant.*/
+/* ------------------------------------------------------------------ */
+html {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior: none;
+}
+
+body {
+  overscroll-behavior: none;
+}
+
+button,
+a,
+[role='button'],
+input[type='checkbox'],
+input[type='radio'] {
+  touch-action: manipulation;
+}
+
+button,
+[role='button'] {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* A focused input under 16px makes iOS zoom in and stay zoomed. */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
