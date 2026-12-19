@@ -11,27 +11,12 @@ import {
 } from './ui/dialog.jsx';
 import { Button } from './ui/button.jsx';
 import { api } from '../lib/api.js';
-
-function dateLabel(value) {
-  return new Date(value).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
-}
-
-const STATUS_LABELS = { active: 'Active', used: 'Used', expired: 'Expired', revoked: 'Revoked' };
-
-const STATUS_CLASSES = {
-  active: 'border-accent-line bg-accent-soft text-accent-text',
-  used: 'border-line bg-surface-2 text-ink-muted',
-  expired: 'border-line bg-surface-2 text-ink-faint',
-  revoked: 'border-danger-soft bg-transparent text-danger'
-};
-
-function statusOf(invite) {
-  if (STATUS_LABELS[invite.status]) return invite.status;
-  if (invite.revokedAt) return 'revoked';
-  if (invite.usedAt) return 'used';
-  if (new Date(invite.expiresAt) <= new Date()) return 'expired';
-  return 'active';
-}
+import {
+  INVITE_STATUS_CLASSES as STATUS_CLASSES,
+  INVITE_STATUS_LABELS as STATUS_LABELS,
+  inviteDateLabel as dateLabel,
+  inviteStatusOf as statusOf
+} from '../lib/invites.js';
 
 export default function InviteDialog({ open, onOpenChange }) {
   const [invites, setInvites] = useState([]);

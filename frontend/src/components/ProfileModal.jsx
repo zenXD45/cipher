@@ -11,6 +11,7 @@ import {
 import { Button } from './ui/button.jsx';
 import { Input } from './ui/input.jsx';
 import DevicesPanel from './DevicesPanel.jsx';
+import SecurityOverview from './SecurityOverview.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useChat } from '../context/ChatContext.jsx';
 import { useTheme } from '../lib/theme.js';
@@ -32,6 +33,7 @@ const SECTIONS = [
   { id: 'appearance', label: 'Appearance' },
   { id: 'privacy', label: 'Privacy' },
   { id: 'notifications', label: 'Notifications' },
+  { id: 'overview', label: 'Security overview' },
   { id: 'devices', label: 'Devices' },
   { id: 'security', label: 'Security' },
   { id: 'blocked', label: 'Blocked people' },
@@ -525,6 +527,10 @@ export default function ProfileModal({ onClose }) {
                   {savingPrivacy ? 'Saving…' : privacyStatus}
                 </p>
               </div>
+            </Group>
+
+            <Group id="overview" title="Security overview">
+              <SecurityOverview />
             </Group>
 
             <Group id="devices" title="Devices">

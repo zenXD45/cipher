@@ -1565,6 +1565,34 @@ step = 'identity reset warning'
     (await page.$eval('input[name="readReceipts"]', (el) => el.checked)) &&
       (await page.$eval('input[name="typingIndicators"]', (el) => el.checked))
   );
+  const overview = await waitFor(
+    page,
+    async () => {
+      const summary = await page.$eval('.security-summary', (el) => el.textContent).catch(() => '');
+      const contacts = await page.$$eval('.security-contact', (els) =>
+        els.map((el) => el.querySelector('.security-contact-status')?.textContent.trim() || '')
+      );
+      return contacts.length && /verified/.test(summary) ? { summary, contacts } : null;
+    },
+    8000,
+    'security overview'
+  );
+  check(
+    'security overview lists contacts with a trust state',
+    overview.contacts.every((label) => ['Verified', 'Legacy verification', 'Not verified'].includes(label)),
+    JSON.stringify(overview)
+  );
+  const overviewInvites = await waitFor(
+    page,
+    async () => {
+      const rows = await page.$$('.security-invite');
+      if (rows.length) return true;
+      return page.evaluate(() => /No invites yet/.test(document.querySelector('.security-overview')?.textContent || ''));
+    },
+    8000,
+    'security overview invites'
+  );
+  check('security overview shows invite history', Boolean(overviewInvites));
   await settingsSetToggle(page, 'readReceipts', false);
   await settingsSetToggle(page, 'typingIndicators', false);
   const storedSettings = await page.evaluate(async () => {
