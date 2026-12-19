@@ -9,6 +9,7 @@ import { Challenge } from '../models/Challenge.js';
 import { Device } from '../models/Device.js';
 import { Pairing } from '../models/Pairing.js';
 import { PushSubscription } from '../models/PushSubscription.js';
+import { Session } from '../models/Session.js';
 import { Verification } from '../models/Verification.js';
 import { canAccessPeer, connectionPair, hiddenPeerIds } from '../utils/access.js';
 import { consumeReauthNonce } from '../utils/bootstrap.js';
@@ -254,6 +255,7 @@ export async function deleteAccount(req, res) {
   await Challenge.deleteMany({ userId: req.userId });
   await Verification.deleteMany({ $or: [{ userId: req.userId }, { peerId: req.userId }] });
   await PushSubscription.deleteMany({ userId: req.userId });
+  await Session.deleteMany({ userId: req.userId });
   await User.deleteOne({ _id: req.userId });
   res.json({ ok: true });
 }

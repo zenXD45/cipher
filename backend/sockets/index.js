@@ -6,6 +6,7 @@ import { Pairing } from '../models/Pairing.js';
 import { canAccessPeer } from '../utils/access.js';
 import { canon, sha256Hex } from '../utils/canonical.js';
 import { verifyEcdsa } from '../utils/deviceCrypto.js';
+import { activeSession } from '../utils/sessions.js';
 
 const TYPING_WINDOW_MS = 1000;
 const TYPING_MAX = 15;
@@ -40,6 +41,14 @@ export async function disconnectUserSockets(io, userId) {
   }
 }
 
+export async function disconnectSessionSockets(io, sessionId) {
+  if (!io || !sessionId) return;
+  const sockets = await io.fetchSockets();
+  for (const socket of sockets) {
+    if (socket.data.sessionId === sessionId) socket.disconnect(true);
+  }
+}
+
 export default function initSockets(io) {
   io.use(async (socket, next) => {
     const auth = socket.handshake.auth || {};
@@ -55,6 +64,17 @@ export default function initSockets(io) {
     }
     if (!user) return next(new Error('Account no longer exists'));
     if ((payload.tv ?? 0) !== (user.tokenVersion ?? 0)) return next(new Error('Session expired'));
+
+    if (payload.sid) {
+      let session;
+      try {
+        session = await activeSession(payload.sid, payload.sub);
+      } catch {
+        return next(new Error('Session invalid'));
+      }
+      if (!session) return next(new Error('Session expired'));
+      socket.data.sessionId = payload.sid;
+    }
 
     socket.userId = payload.sub;
     socket.data.userId = payload.sub;

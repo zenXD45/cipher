@@ -3,7 +3,8 @@ import { User } from '../models/User.js';
 import { signToken } from '../utils/token.js';
 import { issueBootstrapToken } from '../utils/bootstrap.js';
 import { verifyGoogleCredential, GoogleAuthError } from '../utils/google.js';
-import { disconnectUserSockets } from '../sockets/index.js';
+import { disconnectSessionSockets, disconnectUserSockets } from '../sockets/index.js';
+import { createSession, revokeSession, revokeUserSessions } from '../utils/sessions.js';
 
 const BCRYPT_ROUNDS = 10;
 
@@ -77,7 +78,8 @@ export async function signup(req, res) {
     avatar: sanitizeAvatar(req.body.avatar)
   });
 
-  const token = signToken(user._id, user.tokenVersion || 0);
+  const sid = await createSession(user._id);
+  const token = signToken(user._id, user.tokenVersion || 0, sid);
   const payload = { token, user: publicUser(user) };
   if (!user.identity && !user.activeKey) {
     payload.bootstrapToken = await issueBootstrapToken(user._id);
@@ -106,7 +108,8 @@ export async function login(req, res) {
     return res.status(401).json({ error: 'Wrong username or password' });
   }
 
-  const token = signToken(user._id, user.tokenVersion || 0);
+  const sid = await createSession(user._id);
+  const token = signToken(user._id, user.tokenVersion || 0, sid);
   const payload = { token, user: publicUser(user) };
   if (!user.identity && !user.activeKey) {
     payload.bootstrapToken = await issueBootstrapToken(user._id);
@@ -182,7 +185,8 @@ export async function googleLogin(req, res) {
     );
   }
 
-  const jwt = signToken(user._id, user.tokenVersion || 0);
+  const sid = await createSession(user._id);
+  const jwt = signToken(user._id, user.tokenVersion || 0, sid);
   const payload = { token: jwt, user: publicUser(user) };
   if (!user.identity && !user.activeKey) {
     payload.bootstrapToken = await issueBootstrapToken(user._id);
@@ -191,8 +195,15 @@ export async function googleLogin(req, res) {
 }
 
 export async function logout(req, res) {
-  await User.updateOne({ _id: req.userId }, { $inc: { tokenVersion: 1 } });
   const io = req.app.get('io');
+  if (req.sessionId) {
+    await revokeSession(req.sessionId, req.userId);
+    await disconnectSessionSockets(io, req.sessionId);
+    return res.json({ ok: true });
+  }
+  // Tokens minted before per-device sessions: fall back to the old
+  // account-wide invalidation.
+  await User.updateOne({ _id: req.userId }, { $inc: { tokenVersion: 1 } });
   io?.in(`user:${req.userId}`).disconnectSockets(true);
   await disconnectUserSockets(io, req.userId);
   res.json({ ok: true });
@@ -213,9 +224,12 @@ export async function changePassword(req, res) {
 
   const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
   const tokenVersion = (req.user.tokenVersion || 0) + 1;
+  const deviceId = req.session?.deviceId ?? null;
   await User.updateOne({ _id: req.userId }, { $set: { passwordHash }, $inc: { tokenVersion: 1 } });
+  await revokeUserSessions(req.userId);
+  const sid = await createSession(req.userId, deviceId);
   const io = req.app.get('io');
   io?.in(`user:${req.userId}`).disconnectSockets(true);
   await disconnectUserSockets(io, req.userId);
-  res.json({ token: signToken(req.userId, tokenVersion) });
+  res.json({ token: signToken(req.userId, tokenVersion, sid) });
 }

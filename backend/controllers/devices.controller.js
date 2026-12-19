@@ -23,6 +23,12 @@ import {
 import { publicIdentity, validateIdentityPayload } from '../utils/identity.js';
 import { storeStatement, currentStatement, assertOneDelta, DeviceListError } from '../utils/deviceLists.js';
 import { signToken } from '../utils/token.js';
+import {
+  bindSessionToDevice,
+  createSession,
+  revokeDeviceSessions,
+  revokeUserSessions
+} from '../utils/sessions.js';
 import { verifyGoogleCredential, GoogleAuthError } from '../utils/google.js';
 import { profilePeers } from './users.controller.js';
 import { disconnectUserSockets } from '../sockets/index.js';
@@ -102,6 +108,7 @@ export async function registerDevice(req, res) {
       { $set: update },
       { new: true }
     ).lean();
+    await bindSessionToDevice(req.sessionId, req.userId, existing.deviceId);
     return res.status(200).json({ device: publicDevice(refreshed) });
   }
 
@@ -124,6 +131,7 @@ export async function registerDevice(req, res) {
     lastSeenAt: new Date(),
     expiresAt: new Date(Date.now() + PENDING_TTL_MS)
   });
+  await bindSessionToDevice(req.sessionId, req.userId, device.deviceId);
 
   res.status(201).json({ device: publicDevice(device) });
 }
@@ -503,12 +511,15 @@ export async function resetIdentity(req, res) {
     { new: true }
   ).lean();
 
+  await revokeUserSessions(req.userId);
+  const sid = await createSession(req.userId, deviceDoc.deviceId);
+
   const io = req.app.get('io');
   io?.in(`user:${req.userId}`).disconnectSockets(true);
   await disconnectUserSockets(io, req.userId);
 
   res.json({
-    token: signToken(req.userId, user.tokenVersion),
+    token: signToken(req.userId, user.tokenVersion, sid),
     identity: identityDoc,
     device: publicDevice(deviceDoc),
     deviceList: { statement, signature, epoch: statement.epoch }
@@ -850,6 +861,7 @@ export async function revokeDevice(req, res) {
   }
 
   await PushSubscription.deleteMany({ userId: req.userId, deviceId: target.deviceId });
+  await revokeDeviceSessions(req.userId, target.deviceId);
 
   const revoked = await Device.findOne({ _id: target._id }).lean();
 
