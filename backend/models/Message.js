@@ -39,11 +39,14 @@ const messageSchema = new mongoose.Schema({
   keyId: { type: String, match: /^[0-9a-f]{64}$/ },
   nonce: { type: String },
   readAt: { type: Date, default: null, index: true },
+  expiresAt: { type: Date, default: null },
+  deletedAt: { type: Date, default: null },
   createdAt: { type: Date, default: Date.now, index: true }
 });
 
 messageSchema.index({ senderId: 1, recipientId: 1, createdAt: -1 });
 messageSchema.index({ recipientId: 1, readAt: 1 });
+messageSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 messageSchema.set('toJSON', {
   virtuals: true,

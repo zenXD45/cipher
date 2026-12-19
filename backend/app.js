@@ -354,6 +354,12 @@ export function createApp(overrides = {}) {
   api.delete('/invites/:id', requireAuth, invites.revokeInvite);
 
   api.get('/conversations', requireAuth, messages.listConversations);
+  api.put(
+    '/conversations/:peerId/disappearing',
+    requireAuth,
+    requireDeviceSignatureIfIdentity(),
+    messages.setDisappearing
+  );
   api.get(
     '/messages/:userId',
     requireAuth,
@@ -363,6 +369,12 @@ export function createApp(overrides = {}) {
   );
   api.post('/messages/:userId', requireAuth, messages.send);
   api.post('/messages/:id/read', requireAuth, messages.markRead);
+  api.delete(
+    '/messages/:id',
+    requireAuth,
+    requireDeviceSignatureIfIdentity(),
+    messages.deleteMessage
+  );
 
   api.get('/push/public-key', requireAuth, push.getPublicKey);
   api.post(

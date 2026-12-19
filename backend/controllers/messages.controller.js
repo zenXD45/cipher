@@ -3,7 +3,8 @@ import { Message } from '../models/Message.js';
 import { User } from '../models/User.js';
 import { Device } from '../models/Device.js';
 import { Connection } from '../models/Connection.js';
-import { canAccessPeer, hiddenPeerIds } from '../utils/access.js';
+import { ConversationSetting } from '../models/ConversationSetting.js';
+import { canAccessPeer, connectionPair, hiddenPeerIds } from '../utils/access.js';
 import { notifyNewMessage } from '../utils/push.js';
 import { canon, canonicalB64, sha256Hex } from '../utils/canonical.js';
 import {
@@ -36,6 +37,17 @@ const WRAPPED_KEY_BYTES = 256;
 const LEGACY_UPDATED = 'This contact needs the updated Cipher.';
 const NO_DEVICE = 'No active device for this account.';
 const STALE_EPOCHS = 'Device list changed. Reload the conversation and try again.';
+const DISAPPEAR_OPTIONS = new Set([0, 3600, 86400, 604800]);
+
+function liveMessageClause(now = new Date()) {
+  return { $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] };
+}
+
+async function disappearAfterFor(userId, peerId) {
+  const { a, b } = connectionPair(userId, peerId);
+  const row = await ConversationSetting.findOne({ a, b }).select('disappearAfter').lean();
+  return row?.disappearAfter || 0;
+}
 
 function bad(message) {
   return { status: 400, message };
@@ -318,7 +330,7 @@ function messageBase(doc) {
     id: String(doc._id),
     senderId: String(doc.senderId),
     recipientId: String(doc.recipientId),
-    payload: doc.payload,
+    payload: doc.payload ?? null,
     keyId: doc.keyId || '',
     nonce: doc.nonce || '',
     senderDeviceId: doc.senderDeviceId || '',
@@ -327,6 +339,9 @@ function messageBase(doc) {
     recipientEpoch: doc.recipientEpoch ?? null,
     signature: doc.signature || '',
     read: Boolean(doc.readAt),
+    expiresAt: doc.expiresAt || null,
+    deleted: Boolean(doc.deletedAt),
+    deletedAt: doc.deletedAt || null,
     createdAt: doc.createdAt
   };
 }
@@ -344,12 +359,17 @@ function emitMessage(req, doc) {
 export async function listConversations(req, res) {
   const me = new mongoose.Types.ObjectId(req.userId);
   const rows = await Message.aggregate([
-    { $match: { $or: [{ senderId: me }, { recipientId: me }] } },
+    {
+      $match: {
+        $and: [{ $or: [{ senderId: me }, { recipientId: me }] }, liveMessageClause()]
+      }
+    },
     {
       $project: {
         peer: { $cond: [{ $eq: ['$senderId', me] }, '$recipientId', '$senderId'] },
         mine: { $eq: ['$senderId', me] },
         readAt: 1,
+        deletedAt: { $ifNull: ['$deletedAt', null] },
         createdAt: 1
       }
     },
@@ -360,7 +380,19 @@ export async function listConversations(req, res) {
         lastMine: { $first: '$mine' },
         lastAt: { $first: '$createdAt' },
         unread: {
-          $sum: { $cond: [{ $and: [{ $eq: ['$mine', false] }, { $eq: ['$readAt', null] }] }, 1, 0] }
+          $sum: {
+            $cond: [
+              {
+                $and: [
+                  { $eq: ['$mine', false] },
+                  { $eq: ['$readAt', null] },
+                  { $eq: ['$deletedAt', null] }
+                ]
+              },
+              1,
+              0
+            ]
+          }
         }
       }
     },
@@ -438,35 +470,31 @@ export async function getThread(req, res) {
     return res.status(403).json({ error: 'You are not connected to this user' });
   }
 
-  const filter = {
-    $or: [
-      { senderId: req.userId, recipientId: peerId },
-      { senderId: peerId, recipientId: req.userId }
-    ]
-  };
+  const scope = [
+    { senderId: req.userId, recipientId: peerId },
+    { senderId: peerId, recipientId: req.userId }
+  ];
   const before = req.query.before;
   if (before && mongoose.isValidObjectId(before)) {
-    const cursor = await Message.findOne({
-      _id: before,
-      $or: [
-        { senderId: req.userId, recipientId: peerId },
-        { senderId: peerId, recipientId: req.userId }
-      ]
-    })
+    const cursor = await Message.findOne({ _id: before, $or: scope })
       .select('createdAt')
       .lean();
-    if (cursor) filter.$or.forEach((clause) => (clause.createdAt = { $lt: cursor.createdAt }));
+    if (cursor) scope.forEach((clause) => (clause.createdAt = { $lt: cursor.createdAt }));
   }
+  const filter = { $and: [{ $or: scope }, liveMessageClause()] };
   const limit = Math.min(Math.max(Number(req.query.limit) || THREAD_PAGE, 1), THREAD_MAX);
 
-  const peer = await User.findById(peerId).select('settings.readReceipts').lean();
+  const [peer, disappearAfter] = await Promise.all([
+    User.findById(peerId).select('settings.readReceipts').lean(),
+    disappearAfterFor(req.userId, peerId)
+  ]);
   const peerReceipts = peer?.settings?.readReceipts !== false;
 
   const messages = await Message.find(filter).sort({ createdAt: -1, _id: -1 }).limit(limit).lean();
   const docs = messages.reverse().map((m) => ({
     id: String(m._id),
     mine: String(m.senderId) === req.userId,
-    payload: m.payload,
+    payload: m.payload ?? null,
     keyId: m.keyId || '',
     nonce: m.nonce || '',
     senderDeviceId: m.senderDeviceId || '',
@@ -475,15 +503,18 @@ export async function getThread(req, res) {
     recipientEpoch: m.recipientEpoch ?? null,
     signature: m.signature || '',
     read: Boolean(m.readAt) && (String(m.senderId) !== req.userId || peerReceipts),
+    expiresAt: m.expiresAt || null,
+    deleted: Boolean(m.deletedAt),
+    deletedAt: m.deletedAt || null,
     createdAt: m.createdAt
   }));
 
-  res.json({ messages: docs });
+  res.json({ messages: docs, settings: { disappearAfter } });
 }
 
 // v2: both sides must be identity-enabled with certified devices; the body is
 // the exact per-device fan-out signed by the sending device.
-async function sendV2(req, res, recipient, sender, body) {
+async function sendV2(req, res, recipient, sender, body, expiresAt) {
   if (!sender.identity) return res.status(400).json({ error: 'v2 messages require an account identity' });
   if (!recipient.identity) return res.status(409).json({ error: LEGACY_UPDATED });
   if (certifiedFromList(sender).length === 0 || certifiedFromList(recipient).length === 0) {
@@ -550,7 +581,8 @@ async function sendV2(req, res, recipient, sender, body) {
     recipientEpoch,
     signature,
     nonce,
-    readAt: null
+    readAt: null,
+    expiresAt
   });
 
   // Race: a certify/revoke may land between the epoch read and the insert.
@@ -571,7 +603,7 @@ async function sendV2(req, res, recipient, sender, body) {
 
 // Legacy D18: rejected outright once the recipient has identity; a sender with
 // identity must sign the envelope and carry its device chain.
-async function sendLegacy(req, res, recipient, body) {
+async function sendLegacy(req, res, recipient, body, expiresAt) {
   // D18 mandates the 409 shape regardless of how malformed the legacy body is.
   if (recipient.identity) {
     if (certifiedFromList(recipient).length === 0) {
@@ -617,7 +649,8 @@ async function sendLegacy(req, res, recipient, body) {
       payload: sealed,
       keyId,
       nonce: body.nonce,
-      readAt: null
+      readAt: null,
+      expiresAt
     });
     const doc = await Message.findById(message._id).lean();
     emitMessage(req, doc);
@@ -676,7 +709,8 @@ async function sendLegacy(req, res, recipient, body) {
     senderDevice,
     senderEpoch,
     signature,
-    readAt: null
+    readAt: null,
+    expiresAt
   });
   const doc = await Message.findById(message._id).lean();
   emitMessage(req, doc);
@@ -714,10 +748,14 @@ export async function send(req, res) {
     return res.status(400).json({ error: 'A sealed message is required' });
   }
 
+  const disappearAfter = await disappearAfterFor(req.userId, recipientId);
+  const expiresAt =
+    disappearAfter > 0 ? new Date(Date.now() + disappearAfter * 1000) : null;
+
   // req.user is the sender; it carries identity and the current signed list.
   return hasPayload
-    ? sendV2(req, res, recipient, req.user, body)
-    : sendLegacy(req, res, recipient, body);
+    ? sendV2(req, res, recipient, req.user, body, expiresAt)
+    : sendLegacy(req, res, recipient, body, expiresAt);
 }
 
 export async function markRead(req, res) {
@@ -739,4 +777,70 @@ export async function markRead(req, res) {
   }
 
   res.json({ id: String(message._id), read: Boolean(message.readAt) });
+}
+
+export async function setDisappearing(req, res) {
+  const peerId = req.params.peerId;
+  if (!mongoose.isValidObjectId(peerId)) return res.status(400).json({ error: 'Invalid user id' });
+  if ((await canAccessPeer(req.userId, peerId)) !== 'ok') {
+    return res.status(403).json({ error: 'You are not connected to this user' });
+  }
+  const seconds = req.body?.seconds;
+  if (!Number.isInteger(seconds) || !DISAPPEAR_OPTIONS.has(seconds)) {
+    return res.status(400).json({ error: 'Invalid disappearing message duration' });
+  }
+
+  const { a, b } = connectionPair(req.userId, peerId);
+  await ConversationSetting.findOneAndUpdate(
+    { a, b },
+    { $set: { disappearAfter: seconds, updatedBy: req.userId, updatedAt: new Date() } },
+    { upsert: true }
+  );
+
+  const io = req.app.get('io');
+  if (io) {
+    io.to(`user:${a}`).emit('conversation:settings', { peerId: String(b), disappearAfter: seconds });
+    io.to(`user:${b}`).emit('conversation:settings', { peerId: String(a), disappearAfter: seconds });
+  }
+  res.json({ disappearAfter: seconds });
+}
+
+export async function deleteMessage(req, res) {
+  const id = req.params.id;
+  if (!mongoose.isValidObjectId(id)) return res.status(400).json({ error: 'Invalid message id' });
+
+  const existing = await Message.findById(id).lean();
+  const mine = existing && String(existing.senderId) === req.userId;
+  const theirs = existing && String(existing.recipientId) === req.userId;
+  if (!existing || (!mine && !theirs)) {
+    return res.status(404).json({ error: 'Message not found' });
+  }
+
+  if (!existing.deletedAt) {
+    await Message.updateOne(
+      { _id: id },
+      {
+        $set: { deletedAt: new Date() },
+        $unset: {
+          payload: 1,
+          senderDevice: 1,
+          senderDeviceId: 1,
+          senderEpoch: 1,
+          recipientEpoch: 1,
+          signature: 1,
+          keyId: 1,
+          nonce: 1
+        }
+      }
+    );
+  }
+
+  const doc = await Message.findById(id).lean();
+  const base = messageBase(doc);
+  const io = req.app.get('io');
+  if (io) {
+    io.to(`user:${doc.senderId}`).emit('message:deleted', { ...base, mine: true });
+    io.to(`user:${doc.recipientId}`).emit('message:deleted', { ...base, mine: false });
+  }
+  res.json({ message: { ...base, mine: String(doc.senderId) === req.userId } });
 }
