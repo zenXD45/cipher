@@ -1301,6 +1301,20 @@ export function ChatProvider({ children }) {
       });
       socket.on('device:revoked', async (payload) => {
         const previous = deviceStateRef.current;
+        // The revoked device's session is revoked too, so it cannot ask the
+        // server for its status; trust the socket event for our own device.
+        if (payload?.deviceId === previous?.deviceId) {
+          const next = { ...previous, status: 'revoked' };
+          deviceStateRef.current = next;
+          try {
+            await setDeviceState(next);
+          } catch {
+            /* storage unavailable; the in-memory state still shows revoked */
+          }
+          socketRef.current?.disconnect();
+          setSocketEpoch((value) => value + 1);
+          return;
+        }
         try {
           const next = await loadOwnDevices();
           if (next && payload?.deviceId === previous?.deviceId && next.status !== previous?.status) {
@@ -1338,7 +1352,8 @@ export function ChatProvider({ children }) {
     rememberDeviceKeys,
     rememberProfileDevices,
     installTrust,
-    loadOwnDevices
+    loadOwnDevices,
+    setDeviceState
   ]);
 
   const value = useMemo(

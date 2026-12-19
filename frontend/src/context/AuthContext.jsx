@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
-import { api, getToken, setToken, tokenPresent } from '../lib/api.js';
+import { api, getToken, setToken } from '../lib/api.js';
 import { API_BASE } from '../lib/config.js';
 import * as keyStore from '../lib/keyStore.js';
 import { canon } from '../lib/canonical.js';
@@ -199,6 +199,18 @@ function withSettings(storedUser) {
 
 function deviceCredentials(state) {
   return { deviceId: state.deviceId, signPrivateKey: state.signKeys.privateKey };
+}
+
+// Read the subject without trusting the token: a revoked session is already
+// rejected by the server, and this only picks which local device slot to show.
+function tokenSubject(token) {
+  try {
+    const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const payload = JSON.parse(atob(part));
+    return typeof payload.sub === 'string' ? payload.sub : null;
+  } catch {
+    return null;
+  }
 }
 
 // Device-list rows are rebuilt explicitly so an unexpected field cannot ride
@@ -452,7 +464,8 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     let cancelled = false;
     async function restore() {
-      if (!tokenPresent()) {
+      const token = getToken();
+      if (!token) {
         setReady(true);
         return;
       }
@@ -469,7 +482,20 @@ export function AuthProvider({ children }) {
         if (cancelled) return;
         setUser(withSettings(storedUser));
       } catch {
-        setToken(null);
+        const sub = tokenSubject(token);
+        let revoked = null;
+        if (sub) {
+          try {
+            const state = await keyStore.getDeviceState(sub);
+            if (state?.status === 'revoked') revoked = state;
+          } catch {
+            /* storage unavailable; fall back to signed out */
+          }
+        }
+        if (!cancelled) {
+          if (revoked) setDeviceStateValue(revoked);
+          else setToken(null);
+        }
       }
       if (!cancelled) setReady(true);
     }

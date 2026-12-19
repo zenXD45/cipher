@@ -26,9 +26,10 @@ function Gate({ initialInvite }) {
     );
   }
 
+  if (deviceStatus === 'revoked') return <DeviceBlocked reason="revoked" />;
+
   if (user) {
     if (bootstrapError === 'lost-key') return <DeviceBlocked reason="lost-key" />;
-    if (deviceStatus === 'revoked') return <DeviceBlocked reason="revoked" />;
     if (deviceStatus !== 'certified') {
       return (
         <>

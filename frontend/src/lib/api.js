@@ -39,7 +39,7 @@ async function request(path, { method = 'GET', body, bodyString, headers = {} } 
   // A failed re-auth for reset/delete is retryable in its dialog; a 401 there
   // must not sign the user out of the session that is asking them to confirm.
   const retryableAuthPaths = new Set(['/api/identity/reset', '/api/account']);
-  if (res.status === 401 && token && path !== '/auth/me' && !retryableAuthPaths.has(path)) {
+  if (res.status === 401 && token && path !== '/api/auth/me' && !retryableAuthPaths.has(path)) {
     window.dispatchEvent(new CustomEvent('cipher:unauthorized'));
   }
 
