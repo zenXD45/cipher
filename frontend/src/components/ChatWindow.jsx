@@ -1,6 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { Ban, Fingerprint, MoreHorizontal, Pencil, ShieldCheck, UserMinus } from 'lucide-react';
+import {
+  Ban,
+  Fingerprint,
+  MoreHorizontal,
+  Pencil,
+  ShieldCheck,
+  Timer,
+  Trash2,
+  UserMinus
+} from 'lucide-react';
 import Avatar from './Avatar.jsx';
+import DisappearingDialog from './DisappearingDialog.jsx';
 import Icon from './Icon.jsx';
 import NicknameDialog from './NicknameDialog.jsx';
 import { Button } from './ui/button.jsx';
@@ -11,6 +21,7 @@ import { useChat } from '../context/ChatContext.jsx';
 import SafetyNumberDialog from './SafetyNumberDialog.jsx';
 import { api } from '../lib/api.js';
 import { MAX_MESSAGE_CHARS } from '../lib/crypto.js';
+import { disappearingLabel } from '../lib/disappearing.js';
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
@@ -62,11 +73,12 @@ function groupRuns(messages) {
 }
 
 function MessageRow({ message, group, follows, index }) {
-  const { readMessage } = useChat();
+  const { readMessage, deleteMessage } = useChat();
   const { authEpoch, deviceState } = useAuth();
   const [dossierOpen, setDossierOpen] = useState(false);
   const [body, setBody] = useState(null);
   const [revealed, setRevealed] = useState(false);
+  const deleted = Boolean(message.deleted);
 
   const v2 = message.payload?.v === 2;
   const myKeyCopy = v2
@@ -78,6 +90,11 @@ function MessageRow({ message, group, follows, index }) {
     let active = true;
     setBody(null);
     setRevealed(false);
+    if (message.deleted) {
+      return () => {
+        active = false;
+      };
+    }
     readMessage(message).then((result) => {
       if (active) setBody(result);
     });
@@ -85,6 +102,11 @@ function MessageRow({ message, group, follows, index }) {
       active = false;
     };
   }, [message, readMessage, authEpoch, deviceState?.status, deviceState?.deviceList?.epoch]);
+
+  async function handleDelete() {
+    if (!window.confirm('Delete this message for both of you? This cannot be undone.')) return;
+    await deleteMessage(message.id);
+  }
 
   const quarantined = body?.state === 'quarantine';
   const text = body?.text ?? null;
@@ -105,23 +127,29 @@ function MessageRow({ message, group, follows, index }) {
 
   return (
     <article
-      className={bubbleClass}
+      className={`${bubbleClass}${deleted ? ' message-tombstone' : ''}`}
       data-group={group}
-      data-authenticity={body?.state ?? (body?.locked ? 'locked' : 'pending')}
+      data-deleted={deleted ? 'true' : undefined}
+      data-authenticity={deleted ? 'deleted' : body?.state ?? (body?.locked ? 'locked' : 'pending')}
       aria-label={message.mine ? 'You' : 'Them'}
       style={index < 4 ? { '--i': index } : undefined}
     >
-      {showText ? (
+      {deleted ? (
+        <div className="bubble-text whitespace-pre-wrap break-words font-serif text-[16.5px] italic leading-[1.55] text-ink-faint">
+          Message deleted
+        </div>
+      ) : null}
+      {!deleted && showText ? (
         <div className="bubble-text whitespace-pre-wrap break-words font-serif text-[16.5px] leading-[1.55]">
           {text}
         </div>
       ) : null}
-      {!showText && !quarantined ? (
+      {!deleted && !showText && !quarantined ? (
         <div className="bubble-text whitespace-pre-wrap break-words font-serif text-[16.5px] leading-[1.55]">
           {lockedText ?? 'decrypting…'}
         </div>
       ) : null}
-      {quarantined && !revealed ? (
+      {!deleted && quarantined && !revealed ? (
         <div className="message-quarantine">
           <p className="text-[13px] leading-[1.45] text-ink-muted">
             This message cannot be attributed to a device this browser trusts.
@@ -135,7 +163,7 @@ function MessageRow({ message, group, follows, index }) {
           </button>
         </div>
       ) : null}
-      {stateLabel ? (
+      {!deleted && stateLabel ? (
         <p
           className={`message-state mt-1.5 inline-flex items-center gap-1 text-[11.5px] ${
             body.state === 'verified' ? 'text-accent-text' : 'text-ink-faint'
@@ -150,13 +178,13 @@ function MessageRow({ message, group, follows, index }) {
         <time className="message-time" dateTime={new Date(message.createdAt).toISOString()}>
           {timeLabel(message.createdAt)}
         </time>
-        {showText ? (
+        {!deleted && showText ? (
           <span className="inline-flex items-center text-accent-text" title="Decrypted in browser">
             <Icon name="lock" size={11} strokeWidth={2} />
             <span className="sr-only">Decrypted in browser</span>
           </span>
         ) : null}
-        {message.mine ? (
+        {!deleted && message.mine ? (
           <span
             className={`read-receipt w-[44px] text-right ${message.read ? 'is-read font-semibold text-accent-text' : ''}`}
             data-read={message.read ? 'true' : 'false'}
@@ -164,18 +192,31 @@ function MessageRow({ message, group, follows, index }) {
             {message.read ? '✓ read' : '✓ sent'}
           </span>
         ) : null}
-        <button
-          type="button"
-          className="dossier-toggle ml-auto inline-flex h-6 w-6 items-center justify-center rounded-[6px] text-ink-faint transition-colors hover:bg-surface-3 hover:text-ink focus-visible:ring-1 focus-visible:ring-brand"
-          aria-expanded={dossierOpen}
-          title="cipher dossier"
-          onClick={() => setDossierOpen((v) => !v)}
-        >
-          <Fingerprint size={13} aria-hidden="true" />
-          <span className="sr-only">cipher dossier</span>
-        </button>
+        {!deleted ? (
+          <>
+            <button
+              type="button"
+              className="message-delete ml-auto inline-flex h-6 w-6 items-center justify-center rounded-[6px] text-ink-faint transition-colors hover:bg-surface-3 hover:text-danger focus-visible:ring-1 focus-visible:ring-brand"
+              aria-label="Delete message"
+              title="Delete for both"
+              onClick={handleDelete}
+            >
+              <Trash2 size={12} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="dossier-toggle inline-flex h-6 w-6 items-center justify-center rounded-[6px] text-ink-faint transition-colors hover:bg-surface-3 hover:text-ink focus-visible:ring-1 focus-visible:ring-brand"
+              aria-expanded={dossierOpen}
+              title="cipher dossier"
+              onClick={() => setDossierOpen((v) => !v)}
+            >
+              <Fingerprint size={13} aria-hidden="true" />
+              <span className="sr-only">cipher dossier</span>
+            </button>
+          </>
+        ) : null}
       </footer>
-      {dossierOpen ? (
+      {!deleted && dossierOpen ? (
         <dl className="cipher-dossier mt-2.5 grid gap-1.5 rounded-[9px] border border-line-soft bg-bg p-3 text-[12px] leading-[1.5]">
           <div>
             <dt className="shrink-0 whitespace-nowrap font-semibold text-ink-faint">Copy</dt>
@@ -237,6 +278,8 @@ export default function ChatWindow() {
     peerNotice,
     peerVerified,
     legacyVerified,
+    disappearAfter,
+    setDisappearAfter,
     closePeer,
     loadOlder,
     send,
@@ -249,6 +292,7 @@ export default function ChatWindow() {
   const [text, setText] = useState('');
   const [nicknameOpen, setNicknameOpen] = useState(false);
   const [verifyOpen, setVerifyOpen] = useState(false);
+  const [disappearingOpen, setDisappearingOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [acting, setActing] = useState(false);
   const [actionError, setActionError] = useState(null);
@@ -354,11 +398,28 @@ export default function ChatWindow() {
                   <span className="hidden sm:inline">direct message · </span>
                 )}
                 decrypted in this browser
+                {disappearAfter > 0 ? (
+                  <span className="disappearing-indicator">
+                    {' '}
+                    · disappears after {disappearingLabel(disappearAfter)}
+                  </span>
+                ) : null}
               </>
             )}
           </p>
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1 max-[861px]:hidden">
+          <button
+            type="button"
+            className={`disappearing-btn icon-btn inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] transition-colors hover:bg-surface-2 hover:text-ink ${
+              disappearAfter > 0 ? 'text-accent-text' : 'text-ink-muted'
+            }`}
+            aria-label="Disappearing messages"
+            title={`Disappearing messages: ${disappearingLabel(disappearAfter)}`}
+            onClick={() => setDisappearingOpen(true)}
+          >
+            <Timer size={15} strokeWidth={1.75} aria-hidden="true" />
+          </button>
           <button
             type="button"
             className="nickname-btn icon-btn inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink"
@@ -457,6 +518,18 @@ export default function ChatWindow() {
                 >
                   <ShieldCheck size={15} strokeWidth={1.75} aria-hidden="true" />
                   {peerVerified ? 'Verified key' : 'Verify key'}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-[13.5px] text-ink hover:bg-surface-2"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setDisappearingOpen(true);
+                  }}
+                >
+                  <Timer size={15} strokeWidth={1.75} aria-hidden="true" />
+                  Disappearing messages
                 </button>
                 <button
                   type="button"
@@ -641,6 +714,13 @@ export default function ChatWindow() {
           legacyVerified={legacyVerified}
           onVerify={markVerified}
           onClose={() => setVerifyOpen(false)}
+        />
+      ) : null}
+      {disappearingOpen ? (
+        <DisappearingDialog
+          value={disappearAfter}
+          onSave={setDisappearAfter}
+          onClose={() => setDisappearingOpen(false)}
         />
       ) : null}
     </section>

@@ -656,6 +656,84 @@ step = "read receipt"
   );
   check('read receipt flips to read live', flipped);
 
+step = "disappearing and delete"
+  // ---- Conversation timer and delete-for-both with live sync ----
+  await page.click('button[aria-label="Disappearing messages"]');
+  await waitFor(page, () => page.$('#disappearing-title'), 5000, 'disappearing dialog');
+  check('disappearing dialog lists four timers', (await page.$$('input[name="disappearing"]')).length === 4);
+  await page.click('input[name="disappearing"][value="86400"]');
+  await clickButton(page, 'Save');
+  check(
+    'disappearing dialog closes after save',
+    await waitFor(page, async () => !(await page.$('#disappearing-title')), 5000, 'disappearing closed')
+  );
+  check(
+    'thread header reflects the timer',
+    await waitFor(page, () => page.$('.disappearing-indicator'), 5000, 'timer indicator')
+  );
+  check(
+    'peer sees the timer live over the socket',
+    await waitFor(pageB, () => pageB.$('.disappearing-indicator'), 8000, 'peer timer indicator')
+  );
+
+  // Turn it back off so later messages are not affected.
+  await page.click('button[aria-label="Disappearing messages"]');
+  await waitFor(page, () => page.$('#disappearing-title'), 5000, 'disappearing dialog reopen');
+  await page.click('input[name="disappearing"][value="0"]');
+  await clickButton(page, 'Save');
+  await waitFor(page, async () => !(await page.$('#disappearing-title')), 5000, 'disappearing closed again');
+  check(
+    'peer clears the timer live too',
+    await waitFor(pageB, async () => !(await pageB.$('.disappearing-indicator')), 8000, 'peer timer cleared')
+  );
+
+  await typeSafely(page, 'textarea[name="message"]', `delete me ${suffix}`);
+  await page.click('.send-btn');
+  await waitFor(
+    page,
+    () =>
+      page.$$eval('.message-bubble', (els) =>
+        els.some((el) => el.textContent.includes('delete me'))
+      ),
+    10000,
+    'delete target bubble'
+  );
+  await waitFor(
+    pageB,
+    () =>
+      pageB.$$eval('.message-bubble', (els) =>
+        els.some((el) => el.textContent.includes('delete me'))
+      ),
+    10000,
+    'peer gets delete target'
+  );
+  page.once('dialog', (dialog) => dialog.accept().catch(() => {}));
+  await page.$$eval('.message-bubble .message-delete', (els) => els[els.length - 1].click());
+  check(
+    'tombstone replaces the message for the sender',
+    await waitFor(
+      page,
+      () =>
+        page.$$eval('.message-tombstone', (els) =>
+          els.some((el) => el.textContent.includes('Message deleted'))
+        ),
+      8000,
+      'sender tombstone'
+    )
+  );
+  check(
+    'tombstone reaches the peer live',
+    await waitFor(
+      pageB,
+      () =>
+        pageB.$$eval('.message-tombstone', (els) =>
+          els.some((el) => el.textContent.includes('Message deleted'))
+        ),
+      8000,
+      'peer tombstone'
+    )
+  );
+
 step = "profile update"
   // ---- Live profile propagation to the open peer ----
   const liveAvatar = 'https://example.org/live-avatar.png';

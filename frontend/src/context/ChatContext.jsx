@@ -181,6 +181,7 @@ export function ChatProvider({ children }) {
   const [legacyVerified, setLegacyVerified] = useState(false);
   const [peerNotice, setPeerNotice] = useState(null);
   const [deviceListError, setDeviceListError] = useState(null);
+  const [disappearAfter, setDisappearAfterState] = useState(0);
   const [socketEpoch, setSocketEpoch] = useState(0);
 
   const socketRef = useRef(null);
@@ -207,6 +208,27 @@ export function ChatProvider({ children }) {
       /* keep last known list */
     }
   }, []);
+
+  // Drop expired bubbles when their deadline passes, even if the server is
+  // offline or the socket missed the TTL deletion.
+  useEffect(() => {
+    const deadlines = messages
+      .filter((m) => m.expiresAt)
+      .map((m) => new Date(m.expiresAt).getTime())
+      .filter((t) => Number.isFinite(t));
+    if (!deadlines.length) return undefined;
+    const delay = Math.max(0, Math.min(...deadlines) - Date.now());
+    const timer = setTimeout(
+      () => {
+        const now = Date.now();
+        setMessages((prev) =>
+          prev.filter((m) => !m.expiresAt || new Date(m.expiresAt).getTime() > now)
+        );
+      },
+      Math.min(delay + 20, 2 ** 31 - 1)
+    );
+    return () => clearTimeout(timer);
+  }, [messages]);
 
   const markUnreadInThread = useCallback(
     async (list) => {
@@ -512,6 +534,7 @@ export function ChatProvider({ children }) {
       setLoadError(null);
       setSelectedPeerId(peerId);
       setMessages([]);
+      setDisappearAfterState(0);
       setPeerNotice(null);
       setKeyWarning(null);
       try {
@@ -573,9 +596,14 @@ export function ChatProvider({ children }) {
           trustWarning(trust) ??
             (legacyKey.warning ? { fingerprint: legacyKey.fingerprint } : null)
         );
-        setMessages(thread.messages);
+        const now = Date.now();
+        const liveMessages = thread.messages.filter(
+          (m) => !m.expiresAt || new Date(m.expiresAt).getTime() > now
+        );
+        setDisappearAfterState(thread.settings?.disappearAfter || 0);
+        setMessages(liveMessages);
         setHasOlder(thread.messages.length === 30);
-        await markUnreadInThread(thread.messages);
+        await markUnreadInThread(liveMessages);
       } catch (err) {
         setPeer(null);
         peerPinRef.current = null;
@@ -591,6 +619,7 @@ export function ChatProvider({ children }) {
     setSelectedPeerId(null);
     setPeer(null);
     setMessages([]);
+    setDisappearAfterState(0);
     setSendError(null);
     setLoadError(null);
     setKeyWarning(null);
@@ -941,6 +970,42 @@ export function ChatProvider({ children }) {
     [busy, refreshConversations, sendV2, user]
   );
 
+  const setDisappearAfter = useCallback(async (seconds) => {
+    const activePeer = peerRef.current;
+    if (!activePeer) return false;
+    const state = deviceStateRef.current;
+    const device =
+      state?.deviceId && state?.signKeys?.privateKey
+        ? { deviceId: state.deviceId, signPrivateKey: state.signKeys.privateKey }
+        : undefined;
+    try {
+      const res = await api.setDisappearing(activePeer.id, seconds, device);
+      setDisappearAfterState(res.disappearAfter);
+      return true;
+    } catch (err) {
+      setSendError(err.message);
+      return false;
+    }
+  }, []);
+
+  const deleteMessage = useCallback(async (id) => {
+    const state = deviceStateRef.current;
+    const device =
+      state?.deviceId && state?.signKeys?.privateKey
+        ? { deviceId: state.deviceId, signPrivateKey: state.signKeys.privateKey }
+        : undefined;
+    try {
+      const res = await api.deleteMessage(id, device);
+      setMessages((prev) =>
+        prev.map((m) => (m.id === id ? { ...m, ...res.message, mine: m.mine } : m))
+      );
+      return true;
+    } catch (err) {
+      setSendError(err.message);
+      return false;
+    }
+  }, []);
+
   const readMessage = useCallback(
     async (message) => {
       const activePeer = peerRef.current;
@@ -1199,6 +1264,20 @@ export function ChatProvider({ children }) {
         setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, read: true } : m)));
         refreshConversations();
       });
+      socket.on('message:deleted', (message) => {
+        if (!message?.id) return;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === message.id ? { ...m, ...message, mine: m.mine ?? message.mine } : m
+          )
+        );
+        refreshConversations();
+      });
+      socket.on('conversation:settings', ({ peerId, disappearAfter: value }) => {
+        if (String(selectedRef.current) === String(peerId)) {
+          setDisappearAfterState(Number.isInteger(value) ? value : 0);
+        }
+      });
       socket.on('profile:update', async (profile) => {
         try {
           const trust = await resolvePeerTrust(profile);
@@ -1278,6 +1357,7 @@ export function ChatProvider({ children }) {
       legacyVerified,
       peerNotice,
       deviceListError,
+      disappearAfter,
       openPeer,
       closePeer,
       loadOlder,
@@ -1285,6 +1365,8 @@ export function ChatProvider({ children }) {
       emitTyping,
       markVerified,
       acceptPeerIdentity,
+      setDisappearAfter,
+      deleteMessage,
       readMessage,
       refreshConversations
     }),
@@ -1303,6 +1385,7 @@ export function ChatProvider({ children }) {
       legacyVerified,
       peerNotice,
       deviceListError,
+      disappearAfter,
       openPeer,
       closePeer,
       loadOlder,
@@ -1310,6 +1393,8 @@ export function ChatProvider({ children }) {
       emitTyping,
       markVerified,
       acceptPeerIdentity,
+      setDisappearAfter,
+      deleteMessage,
       readMessage,
       refreshConversations
     ]

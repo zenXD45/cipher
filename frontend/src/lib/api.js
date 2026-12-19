@@ -126,6 +126,20 @@ export const api = {
   },
   sendMessage: (peerId, body) => request(`/api/messages/${peerId}`, { method: 'POST', body }),
   markRead: (messageId) => request(`/api/messages/${messageId}/read`, { method: 'POST' }),
+  setDisappearing: (peerId, seconds, device) => {
+    const path = `/api/conversations/${encodeURIComponent(peerId)}/disappearing`;
+    if (device?.deviceId && device?.signPrivateKey) {
+      return deviceRequest(path, { method: 'PUT', body: { seconds }, ...device });
+    }
+    return request(path, { method: 'PUT', body: { seconds } });
+  },
+  deleteMessage: (messageId, device) => {
+    const path = `/api/messages/${encodeURIComponent(messageId)}`;
+    if (device?.deviceId && device?.signPrivateKey) {
+      return deviceRequest(path, { method: 'DELETE', ...device });
+    }
+    return request(path, { method: 'DELETE' });
+  },
   createInvite: () => request('/api/invites', { method: 'POST' }),
   previewInvite: (token) => request('/api/invites/preview', { method: 'POST', body: { token } }),
   acceptInvite: (token) => request('/api/invites/accept', { method: 'POST', body: { token } }),
